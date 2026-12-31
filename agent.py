@@ -15,9 +15,9 @@ PAIRS=[a+'/'+b for i,a in enumerate(CCYS) for b in CCYS[i+1:]]
 WATCH=PAIRS+['USD/SEK','EUR/SEK','DXY']
 SOURCES={
  'ING': {'index':'https://think.ing.com/articles/', 'host':'think.ing.com'},
- 'UBS': {'index':'https://www.ubs.com/global/en/wealthmanagement/insights/chief-investment-office/house-view/daily.html','host':'ubs.com'},
+ 'UBS': {'index':'https://www.ubs.com/global/en/wealthmanagement/insights/fx-report.html','host':'ubs.com'},
  'Deutsche Bank': {'index':'https://www.dbresearch.de/servlet/reweb2.ReWEB?rwsite=IE-PROD&rwnode=IE-PROD$RI_MAC','host':'dbresearch.de'},
- 'SEB': {'index':'https://sebgroup.com/sv/stora-foretag-och-finansiella-institutioner/ogat-live','host':'sebgroup.com'}
+ 'SEB': {'index':'https://research.sebgroup.com/macro-ficc/reports?reportType=%C3%96gat','host':'research.sebgroup.com'}
 }
 SESSION=requests.Session()
 SESSION.headers.update({'User-Agent':'Mozilla/5.0 (compatible; personal FX research monitor)'})
@@ -72,7 +72,18 @@ def pairs_in(text):
 
 def discover(bank,config):
     soup=fetch(config['index'])
-    if soup is None:return [],'Källsidan kunde inte hämtas'
+    if soup is None:return [],('SEB Research kunde inte hämtas; kan kräva kundåtkomst' if bank=='SEB' else 'Källsidan kunde inte hämtas')
+    if bank=='UBS':
+        # A directly published, dated UBS FX analysis. Do not treat an undated index as new research.
+        link='https://www.ubs.com/global/en/wealthmanagement/insights/marketnews/article.4025276.html'
+        article=fetch(link)
+        if article is None:return [],'Valutasidan tillgänglig; daterad UBS-artikel kunde inte hämtas'
+        date=date_of(article)
+        if not date:return [],'UBS-artikel hittad men inget aktuellt publiceringsdatum verifierat'
+        title=(article.title.get_text(' ',strip=True) if article.title else 'UBS currency opportunities')
+        desc=article.select_one('meta[name="description"]') or article.select_one('meta[property="og:description"]')
+        summary=(desc.get('content','') if desc else '')[:350]
+        return [{'bank':bank,'title':title,'url':link,'date':date,'summary':summary,'pairs':pairs_in(title+' '+summary)}], '1 daterad UBS-valutaartikel verifierad'
     candidates=[];seen=set()
     for a in soup.select('a[href]'):
         link=urljoin(config['index'],a['href']).split('#')[0]
