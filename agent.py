@@ -102,6 +102,9 @@ for bank,qs in queries.items():
                 summary=BeautifulSoup(entry.get('summary',''),'html.parser').get_text(' ',strip=True)[:450]
                 if not trusted_fx_result(bank,title,summary,url):
                     diagnostics['untrusted_or_not_fx']+=1
+                    if diagnostics['untrusted_or_not_fx'] <= 10:
+                       print('REJECTED:', bank, 'HOST:', urlparse(url).hostname, 'TITLE:', 
+                title[:120])
                     continue
                 date=verified_date(entry,url)
                 if not date:
