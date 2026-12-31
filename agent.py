@@ -1,4 +1,4 @@
-import os, html, json, smtplib, requests, feedparser
+import os, html, json, smtplib, requests, feedparser, re
 from pathlib import Path
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -6,32 +6,85 @@ from urllib.parse import quote
 from email.message import EmailMessage
 from bs4 import BeautifulSoup
 
-now=datetime.now(ZoneInfo('Europe/Stockholm'))
-banks={'ING':'site:think.ing.com/articles/ "FX Daily" USD','UBS':'site:ubs.com "CIO" "dollar" currency','Deutsche Bank':'site:equityview.research.db.com FX dollar','SEB':'site:research.sebgroup.com "Week Ahead" USD'}
-rows=[]
-for bank,query in banks.items():
-    try:
-        r=requests.get('https://www.bing.com/search?format=rss&q='+quote(query),timeout=20,headers={'User-Agent':'Mozilla/5.0'});r.raise_for_status()
-        feed=feedparser.parse(r.content)
-        for entry in feed.entries[:4]:
-            title=entry.get('title',''); url=entry.get('link',''); summary=BeautifulSoup(entry.get('summary',''),'html.parser').get_text(' ',strip=True)
-            if not url.startswith('https://'): continue
-            rows.append(dict(bank=bank,title=title,url=url,summary=summary[:400],date=entry.get('published','Ej verifierat')))
-    except Exception as e: print(bank,'unavailable:',e)
+now = datetime.now(ZoneInfo('Europe/Stockholm'))
+ccys = ['EUR','GBP','AUD','NZD','USD','CAD','CHF','JPY']
+# Conventional market quote ordering. 8 choose 2 = 28 distinct pairs.
+pairs = [a+'/'+b for i,a in enumerate(ccys) for b in ccys[i+1:]]
+extras = ['USD/SEK','EUR/SEK','DXY']
+watchlist = pairs + extras
+banks = {
+ 'ING': 'site:think.ing.com/articles/ "FX Daily" currency',
+ 'UBS': 'site:ubs.com/global/en/wealthmanagement/insights/ "currencies" dollar',
+ 'Deutsche Bank': 'site:equityview.research.db.com FX currency dollar',
+ 'SEB': 'site:research.sebgroup.com "FX" currencies',
+}
+# Add one broad cross-currency search per bank for coverage.
+queries = {bank: [base, base+' EUR GBP JPY AUD CAD CHF NZD'] for bank,base in banks.items()}
+
+def find_pairs(text):
+    normalized = re.sub(r'[^A-Z]', '', text.upper())
+    result = []
+    for p in watchlist:
+        if p == 'DXY':
+            if re.search(r'\bDXY\b|dollar index',text,re.I): result.append(p)
+        elif p.replace('/','') in normalized:
+            result.append(p)
+    return result
+
+rows=[]; seen=set()
+for bank,qs in queries.items():
+    for query in qs:
+        try:
+            resp=requests.get('https://www.bing.com/search?format=rss&q='+quote(query),timeout=20,headers={'User-Agent':'Mozilla/5.0'})
+            resp.raise_for_status()
+            feed=feedparser.parse(resp.content)
+            for entry in feed.entries[:8]:
+                url=entry.get('link','')
+                if not url.startswith('https://') or (bank,url) in seen: continue
+                seen.add((bank,url))
+                title=entry.get('title','')
+                summary=BeautifulSoup(entry.get('summary',''),'html.parser').get_text(' ',strip=True)[:450]
+                matched=find_pairs(title+' '+summary)
+                rows.append({'bank':bank,'title':title,'url':url,'summary':summary,
+                             'published':entry.get('published','Ej verifierat'), 'pairs':matched})
+        except Exception as ex:
+            print('Search unavailable for',bank, str(ex))
+
 site=Path('site');site.mkdir(exist_ok=True)
-parts=['<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>USD Bankmonitor</title><style>body{font:16px system-ui;max-width:850px;margin:auto;padding:20px;line-height:1.6;background:#f5f7fa;color:#17233a}section{background:white;padding:20px;margin:18px 0;border-radius:12px}a{color:#0756a4}article{border-top:1px solid #ddd;padding:10px 0}</style><h1>USD Bankmonitor</h1><p>Senaste körning: '+now.strftime('%Y-%m-%d %H:%M %Z')+'</p><p>Bevakning: DXY, EUR/USD, USD/SEK, USD/JPY. Källträffar är inte verifierade aktuella bankprognoser. Läs alltid originalrapporten.</p>']
+parts=['<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor</title>',
+'<style>body{font:16px system-ui;max-width:1050px;margin:auto;padding:18px;line-height:1.5;background:#f5f7fb;color:#18243c}section{background:white;border-radius:12px;padding:18px;margin:18px 0}article{border-top:1px solid #ddd;padding:10px 0}a{color:#0754a3}small{color:#475569}.chips{display:flex;flex-wrap:wrap;gap:6px}.chip{border:1px solid #bac6d7;background:#fff;padding:6px 9px;border-radius:8px;cursor:pointer}.chip[aria-pressed="true"]{background:#124c86;color:#fff}.muted{color:#555}</style>',
+'<h1>Forex Bankmonitor</h1><p>Uppdaterad '+html.escape(now.strftime('%Y-%m-%d %H:%M %Z'))+'</p>',
+'<p>28 G8-korsningar + USD/SEK, EUR/SEK och DXY. Detta är källbevakning, inte verifierade prognoser. Välj ett valutapar för att filtrera källträffarna.</p>',
+'<div class="chips" id="filters"><button class="chip" data-pair="ALL" aria-pressed="true">Alla</button>']
+for p in watchlist: parts.append('<button class="chip" data-pair="'+p+'" aria-pressed="false">'+p+'</button>')
+parts.append('</div><p id="count" aria-live="polite"></p>')
 for bank in banks:
     parts.append('<section><h2>'+html.escape(bank)+'</h2>')
-    for x in [x for x in rows if x['bank']==bank]:
-        parts.append('<article><a href="'+html.escape(x['url'],quote=True)+'">'+html.escape(x['title'])+'</a><p>'+html.escape(x['summary'])+'</p><small>Datum: '+html.escape(x['date'])+'</small></article>')
-    if not any(x['bank']==bank for x in rows):parts.append('<p>Inga sökträffar hittades.</p>')
+    xs=[r for r in rows if r['bank']==bank]
+    if not xs: parts.append('<p>Inga sökträffar hittades.</p>')
+    for x in xs:
+        tags=', '.join(x['pairs']) if x['pairs'] else 'Ej knuten till specifikt valutapar'
+        parts.append('<article data-pairs="'+html.escape('|'.join(x['pairs']),quote=True)+'"><a target="_blank" rel="noopener noreferrer" href="'+html.escape(x['url'],quote=True)+'">'+html.escape(x['title'])+'</a><p>'+html.escape(x['summary'])+'</p><small>Par: '+html.escape(tags)+' | Källdatum: '+html.escape(x['published'])+'</small></article>')
     parts.append('</section>')
-parts.append('<p>Inga automatiska handelsrekommendationer. Ingen konsensus beräknas utan verifierade, daterade bankanalyser.</p>')
+parts.append('<p class="muted">Sökresultat kan vara gamla eller ofullständiga. Ingen prognos, signal eller konsensus antas när en rapport saknas. Kontrollera originalkällan före handel.</p>')
+parts.append('''<script>
+const root=document.querySelector('#filters'), articles=[...document.querySelectorAll('article')], count=document.querySelector('#count');
+function select(pair){let visible=0;for(const a of articles){const show=pair==='ALL'||a.dataset.pairs.split('|').includes(pair);a.hidden=!show;if(show)visible++}for(const b of root.querySelectorAll('button'))b.setAttribute('aria-pressed',String(b.dataset.pair===pair));count.textContent=visible+' källträffar'+(visible===0?' (ingen matchning hittades)':'')}
+root.addEventListener('click',e=>{const b=e.target.closest('button[data-pair]');if(b)select(b.dataset.pair)});select('ALL');
+</script></html>''')
 (site/'index.html').write_text('\n'.join(parts),encoding='utf-8')
-(site/'latest.json').write_text(json.dumps({'updated':now.isoformat(),'items':rows},ensure_ascii=False,indent=2),encoding='utf-8')
-if (now.weekday()<5 and now.hour==8 or os.getenv('GITHUB_EVENT_NAME')=='workflow_dispatch') and all(os.getenv(k) for k in ['SMTP_HOST','SMTP_USER','SMTP_PASSWORD','SMTP_FROM','REPORT_TO']):
-    m=EmailMessage();m['From']=os.environ['SMTP_FROM'];m['To']=os.environ['REPORT_TO'];m['Subject']=('Veckorapport' if now.weekday()==0 else 'Daglig rapport')+' USD '+now.strftime('%Y-%m-%d')
-    m.set_content('USD bankmonitor: DXY, EUR/USD, USD/SEK, USD/JPY\n\n'+'\n'.join(x['bank']+': '+x['title']+'\n'+x['url'] for x in rows)+'\n\nObservera att sökträffar inte är verifierade aktuella prognoser.')
+(site/'latest.json').write_text(json.dumps({'updated':now.isoformat(),'watchlist':watchlist,'items':rows},ensure_ascii=False,indent=2),encoding='utf-8')
+manual=os.getenv('GITHUB_EVENT_NAME')=='workflow_dispatch'
+if ((now.weekday()<5 and now.hour==8) or manual) and all(os.getenv(k) for k in ['SMTP_HOST','SMTP_USER','SMTP_PASSWORD','SMTP_FROM','REPORT_TO']):
+    msg=EmailMessage();msg['From']=os.environ['SMTP_FROM'];msg['To']=os.environ['REPORT_TO']
+    msg['Subject']=('Veckorapport' if now.weekday()==0 and not manual else 'Forexrapport')+' Bankmonitor '+now.strftime('%Y-%m-%d')
+    lines=['Forex Bankmonitor: 28 G8-korsningar, USD/SEK, EUR/SEK och DXY.','Källträffar, inte bankprognoser.','']
+    for bank in banks:
+        lines.append(bank)
+        for x in [r for r in rows if r['bank']==bank]:
+            lines.extend(['- '+x['title']+' | '+(', '.join(x['pairs']) or 'Par ej fastställt'),x['url']])
+        lines.append('')
+    msg.set_content('\n'.join(lines))
     with smtplib.SMTP(os.environ['SMTP_HOST'],int(os.getenv('SMTP_PORT','587')),timeout=30) as smtp:
-        smtp.starttls();smtp.login(os.environ['SMTP_USER'],os.environ['SMTP_PASSWORD']);smtp.send_message(m)
-print('Saved',len(rows),'links')
+        smtp.starttls();smtp.login(os.environ['SMTP_USER'],os.environ['SMTP_PASSWORD']);smtp.send_message(msg)
+print('Dashboard built; sources:',len(rows),'pairs:',len(pairs))
