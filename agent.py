@@ -50,19 +50,44 @@ def trusted_fx_result(bank, title, summary, url):
               'dollar index','dxy','dollar outlook','dollar strength','dollar weakness']
     return any(k in text for k in keywords)
 
-def verified_date(entry):
+def verified_date(entry, url):
+    # First prefer feed metadata, then article metadata from the publisher.
     from email.utils import parsedate_to_datetime
-    raw=entry.get('published') or entry.get('updated')
-    if not raw: return None
+    from datetime import datetime as DT
+    candidates=[entry.get('published'),entry.get('updated')]
     try:
-        d=parsedate_to_datetime(raw)
-        if d.tzinfo is None: d=d.replace(tzinfo=ZoneInfo('UTC'))
-        d=d.astimezone(ZoneInfo('Europe/Stockholm'))
-        if now-timedelta(days=45)<=d<=now+timedelta(days=1):return d.strftime('%Y-%m-%d')
-    except Exception: pass
+        page=requests.get(url,timeout=12,headers={'User-Agent':'Mozilla/5.0'})
+        if page.ok and 'text/html' in page.headers.get('Content-Type',''):
+            soup=BeautifulSoup(page.text[:350000],'html.parser')
+            for selector,attr in [ ('meta[property="article:published_time"]','content'),
+                                   ('meta[name="date"]','content'),
+                                   ('meta[name="pubdate"]','content'),
+                                   ('meta[itemprop="datePublished"]','content'),
+                                   ('time[datetime]','datetime') ]:
+                tag=soup.select_one(selector)
+                if tag and tag.get(attr): candidates.append(tag[attr])
+            for tag in soup.select('script[type="application/ld+json"]')[:5]:
+                try:
+                    data=json.loads(tag.get_text())
+                    nodes=data if isinstance(data,list) else [data]
+                    for node in nodes:
+                        if isinstance(node,dict) and node.get('datePublished'):
+                            candidates.append(node['datePublished'])
+                except (ValueError,TypeError): pass
+    except requests.RequestException: pass
+    for raw in candidates:
+        if not raw: continue
+        try:
+            try: d=DT.fromisoformat(raw.strip().replace('Z','+00:00'))
+            except ValueError: d=parsedate_to_datetime(raw)
+            if d.tzinfo is None: d=d.replace(tzinfo=ZoneInfo('UTC'))
+            d=d.astimezone(ZoneInfo('Europe/Stockholm'))
+            if now-timedelta(days=90)<=d<=now+timedelta(days=1):
+                return d.strftime('%Y-%m-%d')
+        except (ValueError,TypeError,OverflowError): pass
     return None
 
-rows=[]; seen=set()
+rows=[]; seen=set(); diagnostics={'untrusted_or_not_fx':0,'no_recent_date':0,'accepted':0}
 for bank,qs in queries.items():
     for query in qs:
         try:
@@ -75,8 +100,14 @@ for bank,qs in queries.items():
                 seen.add((bank,url))
                 title=entry.get('title','')
                 summary=BeautifulSoup(entry.get('summary',''),'html.parser').get_text(' ',strip=True)[:450]
-                date=verified_date(entry)
-                if not date or not trusted_fx_result(bank,title,summary,url): continue
+                if not trusted_fx_result(bank,title,summary,url):
+                    diagnostics['untrusted_or_not_fx']+=1
+                    continue
+                date=verified_date(entry,url)
+                if not date:
+                    diagnostics['no_recent_date']+=1
+                    continue
+                diagnostics['accepted']+=1
                 matched=find_pairs(title+' '+summary)
                 rows.append({'bank':bank,'title':title,'url':url,'summary':summary,
                              'published':date, 'pairs':matched})
@@ -128,14 +159,15 @@ for bank in banks:
         tags=', '.join(x['pairs']) if x['pairs'] else 'Ej knuten till specifikt valutapar'
         parts.append('<article data-pairs="'+html.escape('|'.join(x['pairs']),quote=True)+'"><a target="_blank" rel="noopener noreferrer" href="'+html.escape(x['url'],quote=True)+'">'+html.escape(x['title'])+'</a><p>'+html.escape(x['summary'])+'</p><small>Par: '+html.escape(tags)+' | Källdatum: '+html.escape(x['published'])+'</small></article>')
     parts.append('</section>')
-parts.append('<p class="muted">Endast sökträffar med FX-nyckelord och verifierbart datum inom 45 dagar visas. Sökresultat kan ändå vara ofullständiga. Ingen prognos, signal eller konsensus antas när en rapport saknas. Kontrollera originalkällan före handel.</p>')
+parts.append('<p>Urval: '+str(diagnostics['accepted'])+' godkända, '+str(diagnostics['no_recent_date'])+' utan verifierat datum inom 90 dagar, '+str(diagnostics['untrusted_or_not_fx'])+' ej FX eller ej bankkälla.</p>')
+parts.append('<p class="muted">Endast sökträffar med FX-nyckelord och verifierbart datum inom 90 dagar visas. Sökresultat kan ändå vara ofullständiga. Ingen prognos, signal eller konsensus antas när en rapport saknas. Kontrollera originalkällan före handel.</p>')
 parts.append('''<script>
 const root=document.querySelector('#filters'), articles=[...document.querySelectorAll('article')], count=document.querySelector('#count');
 function select(pair){let visible=0;for(const a of articles){const show=pair==='ALL'||a.dataset.pairs.split('|').includes(pair);a.hidden=!show;if(show)visible++}for(const b of root.querySelectorAll('button'))b.setAttribute('aria-pressed',String(b.dataset.pair===pair));count.textContent=visible+' källträffar'+(visible===0?' (ingen matchning hittades)':'')}
 root.addEventListener('click',e=>{const b=e.target.closest('button[data-pair]');if(b)select(b.dataset.pair)});select('ALL');
 </script></html>''')
 (site/'index.html').write_text('\n'.join(parts),encoding='utf-8')
-(site/'latest.json').write_text(json.dumps({'updated':now.isoformat(),'watchlist':watchlist,'ai_summary':ai_summary,'items':rows},ensure_ascii=False,indent=2),encoding='utf-8')
+(site/'latest.json').write_text(json.dumps({'updated':now.isoformat(),'watchlist':watchlist,'ai_summary':ai_summary,'items':rows,'diagnostics':diagnostics},ensure_ascii=False,indent=2),encoding='utf-8')
 manual=os.getenv('GITHUB_EVENT_NAME')=='workflow_dispatch'
 if ((now.weekday()<5 and now.hour==8) or manual) and all(os.getenv(k) for k in ['SMTP_HOST','SMTP_USER','SMTP_PASSWORD','SMTP_FROM','REPORT_TO']):
     msg=EmailMessage();msg['From']=os.environ['SMTP_FROM'];msg['To']=os.environ['REPORT_TO']
@@ -149,5 +181,4 @@ if ((now.weekday()<5 and now.hour==8) or manual) and all(os.getenv(k) for k in [
     msg.set_content('\n'.join(lines))
     with smtplib.SMTP(os.environ['SMTP_HOST'],int(os.getenv('SMTP_PORT','587')),timeout=30) as smtp:
         smtp.starttls();smtp.login(os.environ['SMTP_USER'],os.environ['SMTP_PASSWORD']);smtp.send_message(msg)
-print('Dashboard built; sources:',len(rows),'pairs:',len(pairs))
-
+print('Dashboard built; sources:',len(rows),'pairs:',len(pairs),'diagnostics:',diagnostics)
