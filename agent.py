@@ -30,7 +30,7 @@ parts.append('<p>Inga automatiska handelsrekommendationer. Ingen konsensus berä
 (site/'index.html').write_text('\n'.join(parts),encoding='utf-8')
 (site/'latest.json').write_text(json.dumps({'updated':now.isoformat(),'items':rows},ensure_ascii=False,indent=2),encoding='utf-8')
 if now.weekday()<5 and now.hour==8 and all(os.getenv(k) for k in ['SMTP_HOST','SMTP_USER','SMTP_PASSWORD','REPORT_TO']):
-    m=EmailMessage();m['From']=os.environ['SMTP_USER'];m['To']=os.environ['REPORT_TO'];m['Subject']=('Veckorapport' if now.weekday()==0 else 'Daglig rapport')+' USD '+now.strftime('%Y-%m-%d')
+    m=EmailMessage();m['From']=os.environ['SMTP_FROM'];m['To']=os.environ['REPORT_TO'];m['Subject']=('Veckorapport' if now.weekday()==0 else 'Daglig rapport')+' USD '+now.strftime('%Y-%m-%d')
     m.set_content('USD bankmonitor: DXY, EUR/USD, USD/SEK, USD/JPY\n\n'+'\n'.join(x['bank']+': '+x['title']+'\n'+x['url'] for x in rows)+'\n\nObservera att sökträffar inte är verifierade aktuella prognoser.')
     with smtplib.SMTP(os.environ['SMTP_HOST'],int(os.getenv('SMTP_PORT','587')),timeout=30) as smtp:
         smtp.starttls();smtp.login(os.environ['SMTP_USER'],os.environ['SMTP_PASSWORD']);smtp.send_message(m)
