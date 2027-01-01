@@ -1,170 +1,160 @@
-"""Forex Bankmonitor v8: ING direct + Brave Search discovery + PDF parsing.
-Search snippets are discovery only, never bank forecasts.
-"""
+"""Forex Bankmonitor v9: verified articles separate from unverified Brave discoveries."""
 import os,re,json,html,logging,smtplib
 from io import BytesIO
-from pathlib import Path
-from datetime import datetime,timedelta,date
+from datetime import datetime,date,timedelta
 from zoneinfo import ZoneInfo
 from urllib.parse import urlparse,urljoin
+from pathlib import Path
 from email.message import EmailMessage
 import requests
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
-
 logging.basicConfig(level=logging.INFO,format='%(levelname)s %(message)s')
 NOW=datetime.now(ZoneInfo('Europe/Stockholm'))
-MAX_DAYS=int(os.getenv('MAX_ARTICLE_AGE_DAYS','90'))
+MAX_AGE=int(os.getenv('MAX_ARTICLE_AGE_DAYS','90'))
 C=['EUR','GBP','AUD','NZD','USD','CAD','CHF','JPY']
 WATCH=[a+'/'+b for i,a in enumerate(C) for b in C[i+1:]]+['USD/SEK','EUR/SEK','DXY']
 DOMAINS={'ING':['think.ing.com'],'UBS':['ubs.com'],'Deutsche Bank':['dbresearch.com','dbresearch.de'],'SEB':['research.sebgroup.com']}
-INDEX='https://think.ing.com/articles/'
-QUERIES={
- 'UBS':'site:ubs.com/global/en/wealthmanagement/insights/ (forex OR currencies OR dollar) outlook',
- 'Deutsche Bank':'site:dbresearch.com/PROD/IE-PROD/ (FX OR currency OR dollar) outlook',
- 'SEB':'site:research.sebgroup.com/pdf/attachments/ Ögat valutaprognoser filetype:pdf'}
-BACKUP={
- 'UBS':['https://www.ubs.com/global/en/wealthmanagement/insights/marketnews/article.4025276.html'],
- 'Deutsche Bank':['https://www.dbresearch.com/PROD/IE-PROD/PROD0000000000659913.xhtml'],
- 'SEB':['https://research.sebgroup.com/pdf/attachments/6Co6qY1vZE0bakd6WJG7y8JILZmq4q0LTugyyvVIIREB.pdf']}
+QUERIES={'UBS':'site:ubs.com/global/en/wealthmanagement/insights/ (currency OR forex OR dollar) outlook','Deutsche Bank':'site:dbresearch.com/PROD/IE-PROD/ (FX OR currency OR dollar) research','SEB':'site:research.sebgroup.com/pdf/attachments/ Ögat valuta filetype:pdf'}
 MONTH={'januari':1,'februari':2,'mars':3,'april':4,'maj':5,'juni':6,'juli':7,'augusti':8,'september':9,'oktober':10,'november':11,'december':12}
 FX=re.compile(r'\b(?:FX|forex|foreign exchange|currenc(?:y|ies)|dollar|USD|EUR|JPY|valuta\w*|kron\w*|sterling)\b',re.I)
-SESSION=requests.Session();SESSION.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/8)'})
+SESSION=requests.Session();SESSION.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/9)'})
 def host_ok(bank,url):
-    p=urlparse(url);host=(p.hostname or '').lower()
-    return p.scheme=='https' and any(host==d or host.endswith('.'+d) for d in DOMAINS[bank])
+    p=urlparse(url);h=(p.hostname or '').lower()
+    return p.scheme=='https' and any(h==d or h.endswith('.'+d) for d in DOMAINS[bank])
 def fetch(url):
     try:
-        r=SESSION.get(url,timeout=20,stream=True);r.raise_for_status()
-        parts=[];n=0
-        for part in r.iter_content(65536):
-            n+=len(part)
-            if n>8_000_000:raise ValueError('file exceeds 8MB limit')
-            parts.append(part)
-        r._content=b''.join(parts)
+        r=SESSION.get(url,timeout=18,stream=True);r.raise_for_status()
+        chunks=[];size=0
+        for chunk in r.iter_content(65536):
+            size+=len(chunk)
+            if size>8_000_000:raise ValueError('file too large')
+            chunks.append(chunk)
+        r._content=b''.join(chunks)
         return r,None
-    except (requests.RequestException,ValueError) as e:return None,type(e).__name__+': '+str(e)[:75]
-def recent(d):
-    return d and NOW.date()-timedelta(days=MAX_DAYS)<=d<=NOW.date()
+    except (requests.RequestException,ValueError) as e:return None,type(e).__name__+': '+str(e)[:80]
 def parse_date(raw):
     if not raw:return None
-    raw=str(raw).strip()
-    try:return datetime.fromisoformat(raw.replace('Z','+00:00')).date()
+    try:return datetime.fromisoformat(str(raw).strip().replace('Z','+00:00')).date()
     except ValueError:pass
-    m=re.search(r'\b(\d{1,2})\s+('+ '|'.join(MONTH)+r')[,\s]+(20\d{2})\b',raw,re.I)
+    m=re.search(r'\b(\d{1,2})\s+('+ '|'.join(MONTH)+r')[,\s]+(20\d{2})\b',str(raw),re.I)
     if m:
         try:return date(int(m[3]),MONTH[m[2].lower()],int(m[1]))
         except ValueError:pass
     return None
+def recent(d):return d is not None and NOW.date()-timedelta(days=MAX_AGE)<=d<=NOW.date()
 def pairs(text):
     t=text.upper();out=[]
     for p in WATCH:
         pat=r'\bDXY\b|DOLLAR INDEX' if p=='DXY' else r'(?<![A-Z])'+re.escape(p).replace('/',r'\s*/?\s*')+r'(?![A-Z])'
         if re.search(pat,t):out.append(p)
     return out
-def pdf_data(data):
-    if not data.startswith(b'%PDF-'):return None,'not a PDF (HTML or access page returned)'
+def pdf_extract(data):
+    if not data.startswith(b'%PDF-'):return None,'PDF URL returned non-PDF content'
     try:
         reader=PdfReader(BytesIO(data),strict=False)
         if reader.is_encrypted:return None,'encrypted PDF'
-        texts=[p.extract_text() or '' for p in list(reader.pages)[:12]]
-        if len(''.join(texts).strip())<100:return None,'PDF text missing; OCR needed'
-        head=' '.join(texts[:2])[:5000]
-        candidates=re.findall(r'\b\d{1,2}\s+(?:'+ '|'.join(MONTH)+r')[,\s]+20\d{2}\b',head,re.I)
-        # A report may contain several dates: use first issue date, not a future forecast date.
-        published=parse_date(candidates[0]) if candidates else None
-        return (' '.join(texts),published),None
-    except Exception as e:return None,'PDF parsing '+type(e).__name__
-def html_data(data):
+        pages=[p.extract_text() or '' for p in list(reader.pages)[:12]]
+        if len(''.join(pages).strip())<100:return None,'no extractable PDF text (OCR needed)'
+        text=' '.join(pages)
+        dates=re.findall(r'\b\d{1,2}\s+(?:'+ '|'.join(MONTH)+r')[,\s]+20\d{2}\b',' '.join(pages[:2])[:4500],re.I)
+        # The first printed issue date is treated as publication date.
+        return (text,parse_date(dates[0]) if dates else None),None
+    except Exception as e:return None,'PDF parse '+type(e).__name__
+def html_extract(data):
     soup=BeautifulSoup(data[:900000],'html.parser')
     heading=soup.select_one('h1') or soup.title
     title=heading.get_text(' ',strip=True) if heading else 'FX research'
-    meta=soup.select_one('meta[name="description"]') or soup.select_one('meta[property="og:description"]')
-    desc=(meta.get('content','') if meta else '')[:350]
+    desc=soup.select_one('meta[name="description"]') or soup.select_one('meta[property="og:description"]')
+    summary=(desc.get('content','') if desc else '')[:350]
     vals=[]
     for sel,attr in [('meta[property="article:published_time"]','content'),('meta[name="date"]','content'),('meta[name="datePublished"]','content'),('time[datetime]','datetime')]:
-        vals.extend(t.get(attr,'') for t in soup.select(sel))
-    for script in soup.select('script[type="application/ld+json"]'):
+        vals.extend(tag.get(attr,'') for tag in soup.select(sel))
+    for tag in soup.select('script[type="application/ld+json"]'):
         try:
-            obj=json.loads(script.get_text());stack=obj if isinstance(obj,list) else [obj]
-            for node in stack:
+            obj=json.loads(tag.get_text());nodes=obj if isinstance(obj,list) else [obj]
+            for node in nodes:
                 if isinstance(node,dict):vals.append(node.get('datePublished',''))
         except (ValueError,TypeError):pass
-    dates=[parse_date(v) for v in vals]
-    return title,desc,soup.get_text(' ',strip=True)[:6000],next((d for d in dates if recent(d)),None)
-def validate(bank,url,discovery_title=''):
-    if not host_ok(bank,url):return None,'rejected domain'
+    published=next((d for v in vals if (d:=parse_date(v)) and recent(d)),None)
+    return title,summary,soup.get_text(' ',strip=True)[:6000],published
+def verify(bank,url,title_hint=''):
+    if not host_ok(bank,url):return None,'publisher domain mismatch'
     r,error=fetch(url)
     if error:return None,error
-    pdf=urlparse(url).path.lower().endswith('.pdf') or 'application/pdf' in r.headers.get('Content-Type','').lower()
-    if pdf:
-        parsed,error=pdf_data(r.content)
+    is_pdf=urlparse(url).path.lower().endswith('.pdf') or 'application/pdf' in r.headers.get('Content-Type','').lower()
+    if is_pdf:
+        parsed,error=pdf_extract(r.content)
         if error:return None,error
-        text,published=parsed
-        title=discovery_title or ('Ögat - SEB' if bank=='SEB' else bank+' PDF')
-        summary=re.sub(r'\s+',' ',text[:350]);format_='PDF'
+        text,published=parsed;title=title_hint or bank+' PDF';summary=re.sub(r'\s+',' ',text[:350]);fmt='PDF'
     else:
-        if 'html' not in r.headers.get('Content-Type','').lower():return None,'unsupported response type'
-        title,summary,text,published=html_data(r.content);format_='HTML'
-    if not recent(published):return None,'missing or outdated publication date'
-    if not FX.search(title+' '+summary+' '+text[:4000]):return None,'not FX-related'
-    return {'bank':bank,'title':title,'url':url,'date':published.isoformat(),'summary':summary,'pairs':pairs(title+' '+summary+' '+text[:4000]),'format':format_},None
+        if 'html' not in r.headers.get('Content-Type','').lower():return None,'unsupported response format'
+        title,summary,text,published=html_extract(r.content);fmt='HTML'
+    if not recent(published):return None,'publication date not verified within 90 days'
+    if not FX.search(title+' '+summary+' '+text[:4000]):return None,'not FX related'
+    return {'bank':bank,'title':title,'url':url,'date':published.isoformat(),'summary':summary,'pairs':pairs(title+' '+summary+' '+text[:4000]),'format':fmt,'status':'verified'},None
 def brave(bank):
     key=os.getenv('BRAVE_SEARCH_API_KEY')
-    if not key:return [],'BRAVE_SEARCH_API_KEY not configured'
+    if not key:return [],'BRAVE_SEARCH_API_KEY missing'
     try:
-        response=SESSION.get('https://api.search.brave.com/res/v1/web/search',headers={'X-Subscription-Token':key,'Accept':'application/json'},params={'q':QUERIES[bank],'count':10,'freshness':'pm'},timeout=25)
-        response.raise_for_status()
-        results=response.json().get('web',{}).get('results',[])
-        return [(x.get('url',''),x.get('title','')) for x in results if host_ok(bank,x.get('url',''))],None
-    except (requests.RequestException,ValueError,TypeError) as e:return [],'Search API: '+type(e).__name__
-def discover(bank):
-    candidate=[];notes=[]
-    if bank=='ING':
-        r,error=fetch(INDEX)
-        if error:notes.append('ING index: '+error)
-        else:
-            soup=BeautifulSoup(r.content,'html.parser')
-            for a in soup.select('a[href]'):
-                link=urljoin(INDEX,a['href']).split('#')[0]
-                if host_ok(bank,link) and any(t in urlparse(link).path for t in ['/articles/fx-daily-','/articles/fx-outlook-']):candidate.append((link,a.get_text(' ',strip=True)))
-    else:
-        candidate,error=brave(bank)
-        if error:notes.append(error)
-        candidate += [(url,'') for url in BACKUP.get(bank,[])]
-    rows=[];seen=set()
-    for url,title in candidate[:18]:
+        r=SESSION.get('https://api.search.brave.com/res/v1/web/search',headers={'X-Subscription-Token':key,'Accept':'application/json'},params={'q':QUERIES[bank],'count':10,'freshness':'pm'},timeout=25)
+        r.raise_for_status()
+        items=r.json().get('web',{}).get('results',[])
+        return [{'url':x.get('url',''),'title':re.sub('<[^>]+>','',x.get('title','')),'snippet':re.sub('<[^>]+>','',x.get('description',''))} for x in items if host_ok(bank,x.get('url',''))],None
+    except (requests.RequestException,ValueError,TypeError) as e:return [],'Brave API '+type(e).__name__
+def candidates(bank):
+    if bank!='ING':return brave(bank)
+    url='https://think.ing.com/articles/'
+    r,error=fetch(url)
+    if error:return [],'ING index '+error
+    soup=BeautifulSoup(r.content,'html.parser');out=[]
+    for a in soup.select('a[href]'):
+        link=urljoin(url,a['href']).split('#')[0]
+        if host_ok(bank,link) and any(p in urlparse(link).path for p in ['/articles/fx-daily-','/articles/fx-outlook-']):out.append({'url':link,'title':a.get_text(' ',strip=True),'snippet':''})
+    return out,None
+verified=[];discovered=[];status={}
+for bank in DOMAINS:
+    hits,error=candidates(bank)
+    problems=[error] if error else []
+    seen=set();ok=0;unverified=0
+    for hit in hits[:14]:
+        url=hit['url']
         if url in seen:continue
         seen.add(url)
-        item,error=validate(bank,url,title)
-        if item:rows.append(item)
-        elif error:notes.append(error)
-    return rows,f'{len(rows)} verifierade artiklar; '+(', '.join(dict.fromkeys(notes)) if notes else 'OK')
-rows=[];status={}
-for bank in DOMAINS:
-    found,state=discover(bank);rows.extend(found);status[bank]=state
-    logging.info('%s: %s',bank,state)
+        item,reason=verify(bank,url,hit['title'])
+        if item:verified.append(item);ok+=1
+        else:
+            # No date claim based on search ranking or snippet. Link provenance = bank domain only.
+            discovered.append({'bank':bank,'title':hit['title'] or 'Bankpublikation','url':url,'snippet':hit['snippet'][:350],'date':None,'reason':reason,'pairs':pairs(hit['title']+' '+hit['snippet']),'status':'unverified'})
+            unverified+=1
+            if reason:problems.append(reason)
+    status[bank]=f'{ok} verifierade, {unverified} sökträffar ej verifierade; '+(', '.join(dict.fromkeys(problems)) if problems else 'OK')
+    logging.info('%s: %s',bank,status[bank])
 site=Path('site');site.mkdir(exist_ok=True)
-parts=['<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v8</title><style>body{font:16px system-ui;max-width:900px;margin:auto;padding:22px;background:#f5f7fa}section{background:white;border-radius:12px;padding:20px;margin:14px 0}article{border-top:1px solid #ddd;padding:12px 0}</style><h1>Forex Bankmonitor v8</h1><p>28 G8-par, USD/SEK, EUR/SEK och DXY. Endast verifierade och daterade bankkällor.</p>']
+parts=['<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v9</title><style>body{font:16px system-ui;max-width:1000px;margin:auto;padding:24px;background:#f5f7fa;color:#1c2c45}section{background:white;padding:20px;margin:16px 0;border-radius:12px}article{padding:12px 0;border-top:1px solid #ddd}small{color:#555}.warning{background:#fff3df;padding:12px;border-radius:8px}a{color:#0754a3}</style><h1>Forex Bankmonitor v9</h1><p>28 G8-korsningar, USD/SEK, EUR/SEK och DXY.</p><p class="warning">Sökträffar är inte verifierade analyser och ska inte användas som bankprognoser.</p>']
 for bank in DOMAINS:
-    parts.append('<section><h2>'+html.escape(bank)+'</h2><p>'+html.escape(status[bank])+'</p>')
-    for item in rows:
-        if item['bank']!=bank:continue
-        parts.append('<article><a href="'+html.escape(item['url'],quote=True)+'">'+html.escape(item['title'])+'</a><p>'+html.escape(item['summary'])+'</p><small>'+item['date']+' | '+item['format']+' | '+html.escape(', '.join(item['pairs']) or 'Inget specifikt par identifierat')+'</small></article>')
+    parts.append('<section><h2>'+html.escape(bank)+'</h2><p>'+html.escape(status[bank])+'</p><h3>Verifierade FX-analyser</h3>')
+    subset=[x for x in verified if x['bank']==bank]
+    if not subset:parts.append('<p>Inga aktuella analyser kunde verifieras.</p>')
+    for x in subset:
+        parts.append('<article><a href="'+html.escape(x['url'],quote=True)+'">'+html.escape(x['title'])+'</a><p>'+html.escape(x['summary'])+'</p><small>'+x['date']+' | '+x['format']+' | '+html.escape(', '.join(x['pairs']) or 'Inget specifikt valutapar')+'</small></article>')
+    parts.append('<h3>Identifierade publikationer, ej verifierade</h3>')
+    subset=[x for x in discovered if x['bank']==bank]
+    if not subset:parts.append('<p>Inga ytterligare sökträffar.</p>')
+    for x in subset:
+        parts.append('<article><a href="'+html.escape(x['url'],quote=True)+'">'+html.escape(x['title'])+'</a><p>'+html.escape(x['snippet'])+'</p><small>Datum: ej verifierat | Orsak: '+html.escape(x['reason'] or 'okänd')+' | '+html.escape(', '.join(x['pairs']) or 'Inget specifikt valutapar')+'</small></article>')
     parts.append('</section>')
-parts.append('<p>Tomt avsnitt betyder att ingen aktuell artikel verifierades. Sökträffar är inte bankprognoser.</p></html>')
+parts.append('</html>')
 (site/'index.html').write_text('\n'.join(parts),encoding='utf-8')
-(site/'latest.json').write_text(json.dumps({'updated':NOW.isoformat(),'items':rows,'status':status},ensure_ascii=False,indent=2),encoding='utf-8')
+(site/'latest.json').write_text(json.dumps({'updated':NOW.isoformat(),'verified':verified,'discovered_unverified':discovered,'status':status},ensure_ascii=False,indent=2),encoding='utf-8')
 manual=os.getenv('GITHUB_EVENT_NAME')=='workflow_dispatch'
 if (manual or (NOW.weekday()<5 and NOW.hour==8)) and all(os.getenv(k) for k in ['SMTP_HOST','SMTP_USER','SMTP_PASSWORD','SMTP_FROM','REPORT_TO']):
-    msg=EmailMessage();msg['From']=os.environ['SMTP_FROM'];msg['To']=os.environ['REPORT_TO'];msg['Subject']='Forex Bankmonitor v8 '+NOW.strftime('%Y-%m-%d')
-    lines=['Verifierade FX-artiklar från bankernas egna webbplatser.','']
-    for bank in DOMAINS:
-        lines.append(bank+': '+status[bank])
-        for item in rows:
-            if item['bank']==bank:lines.extend([item['date']+' '+item['title'],item['url']])
-        lines.append('')
+    msg=EmailMessage();msg['From']=os.environ['SMTP_FROM'];msg['To']=os.environ['REPORT_TO'];msg['Subject']='Forex Bankmonitor v9 '+NOW.strftime('%Y-%m-%d')
+    lines=['VERIFIERADE FX-ANALYSER:']
+    for x in verified:lines.extend([x['bank']+' | '+x['date']+' | '+x['title'],x['url']])
+    lines.extend(['','IDENTIFIERADE PUBLIKATIONER (EJ VERIFIERADE, INGA BANKPROGNOSER):'])
+    for x in discovered:lines.extend([x['bank']+' | '+x['title']+' | datum ej verifierat | '+str(x['reason']),x['url']])
     msg.set_content('\n'.join(lines))
     with smtplib.SMTP(os.environ['SMTP_HOST'],int(os.getenv('SMTP_PORT','587')),timeout=30) as smtp:
         smtp.starttls();smtp.login(os.environ['SMTP_USER'],os.environ['SMTP_PASSWORD']);smtp.send_message(msg)
-print('Hybrid source monitor:',len(rows),'articles',status)
+print('Hybrid v9:',len(verified),'verified;',len(discovered),'unverified;',status)
