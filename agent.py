@@ -1,4 +1,4 @@
-"""Forex Bankmonitor v11: 3/10/30-day freshness; verified and unverified separate."""
+"""Forex Bankmonitor v12: 3/10/30-day freshness; verified and unverified separate."""
 import os,re,json,html,logging,smtplib
 from io import BytesIO
 from pathlib import Path
@@ -16,14 +16,17 @@ NOW=datetime.now(ZoneInfo('Europe/Stockholm'))
 PAIRS=['EUR/USD','GBP/USD','USD/JPY','USD/CHF','USD/CAD','AUD/USD','NZD/USD','EUR/GBP','EUR/JPY','GBP/JPY','EUR/SEK','USD/SEK']
 WATCH=PAIRS+['DXY']
 LIMITS={'Daglig':3,'Veckovis':10,'Långsiktig':30}
-DOMAINS={'ING':['think.ing.com'],'UBS':['ubs.com'],'Deutsche Bank':['dbresearch.com','dbresearch.de'],'SEB':['research.sebgroup.com','sebgroup.com']}
+DOMAINS={'ING':['think.ing.com'],'UBS':['ubs.com'],'Deutsche Bank':['dbresearch.com','dbresearch.de'],'SEB':['research.sebgroup.com','sebgroup.com'],'OCBC Bank':['ocbc.com'],'ActionForex':['actionforex.com'],'FXStreet':['fxstreet.com']}
 QUERIES={'UBS':['site:ubs.com/global/en/wealthmanagement/insights/ forex currency daily','site:ubs.com/global/en/wealthmanagement/insights/ currency outlook'],
 'Deutsche Bank':['site:dbresearch.com foreign exchange FX dollar outlook','site:dbresearch.de forex currency research'],
-'SEB':['site:research.sebgroup.com/pdf/attachments/ Ögat valuta','site:sebgroup.com FX Pilot valutaprognos']}
+'SEB':['site:research.sebgroup.com/pdf/attachments/ Ögat valuta','site:sebgroup.com FX Pilot valutaprognos'],
+'OCBC Bank':['site:ocbc.com/group/research/ FX daily market outlook','site:ocbc.com/group/research/ FX weekly USD'],
+'ActionForex':['site:actionforex.com/technical-outlook/ EUR/USD Daily Outlook','site:actionforex.com/technical-outlook/ USD/JPY GBP/USD daily outlook'],
+'FXStreet':['site:fxstreet.com/analysis/ EUR/USD USD/JPY forex outlook','site:fxstreet.com/analysis/ dollar DXY currency analysis']}
 MONTH={'januari':1,'februari':2,'mars':3,'april':4,'maj':5,'juni':6,'juli':7,'augusti':8,'september':9,'oktober':10,'november':11,'december':12}
 FX=re.compile(r'\b(?:FX|forex|foreign exchange|currency|currencies|exchange rate|exchange rates|valuta\w*|kronan|växelkurs\w*|dollar outlook|Ögat|FX Pilot)\b',re.I)
 EXCLUDE=re.compile(r'\b(?:FX Networks|TV shows|watch episodes|streaming|movies|television)\b',re.I)
-SESSION=requests.Session();SESSION.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/11)'})
+SESSION=requests.Session();SESSION.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/12)'})
 SESSION.mount('https://',HTTPAdapter(max_retries=Retry(total=2,connect=2,read=2,backoff_factor=1,status_forcelist=[429,500,502,503,504])))
 def host_ok(bank,url):
     p=urlparse(url);h=(p.hostname or '').lower()
@@ -109,12 +112,13 @@ def verify(bank,url,hint=''):
     category=classify(title,summary)
     age=(NOW.date()-published).days
     item={'bank':bank,'title':title,'url':url,'date':published.isoformat(),'age_days':age,'category':category,'summary':summary,'pairs':pairs(title+' '+summary+' '+text[:3500]),'format':fmt,'status':'verified'}
+    item['source_type']='Bankanalys' if bank in ('ING','UBS','Deutsche Bank','SEB','OCBC Bank') else 'Oberoende marknads-/teknisk analys'
     return item,None
 def brave(bank):
     key=os.getenv('BRAVE_SEARCH_API_KEY')
     if not key:return [],['BRAVE_SEARCH_API_KEY missing']
     found=[];errors=[]
-    for query in QUERIES[bank]:
+    for query in QUERIES.get(bank,[]):
         try:
             r=SESSION.get('https://api.search.brave.com/res/v1/web/search',headers={'X-Subscription-Token':key,'Accept':'application/json'},params={'q':query,'count':10,'freshness':'pm'},timeout=25)
             r.raise_for_status()
@@ -153,11 +157,11 @@ for bank in DOMAINS:
     logging.info('%s: %s',bank,status[bank])
 site=Path('site');site.mkdir(exist_ok=True)
 css='body{font:16px system-ui;max-width:1050px;margin:auto;padding:24px;background:#f4f7fb;color:#1c2c45}section{background:white;border-radius:12px;padding:20px;margin:18px 0}article{padding:12px 0;border-top:1px solid #ddd}a{color:#0754a3}.warn{background:#fff3df;padding:12px;border-radius:8px}small{color:#555}'
-parts=['<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v11</title><style>'+css+'</style><h1>Forex Bankmonitor v11</h1><p>Bevakar '+html.escape(', '.join(WATCH))+'</p><p>Daglig: 3 dagar | Veckovis: 10 dagar | Långsiktig: 30 dagar.</p><p class="warn">Ej verifierade sökträffar är inte bankprognoser. Datum kommer från publikationer, inte sökindex.</p>']
+parts=['<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v12</title><style>'+css+'</style><h1>Forex Bankmonitor v12</h1><p>Bevakar '+html.escape(', '.join(WATCH))+'</p><p>Daglig: 3 dagar | Veckovis: 10 dagar | Långsiktig: 30 dagar.</p><p class="warn">Ej verifierade sökträffar är inte bankprognoser. Datum kommer från publikationer, inte sökindex.</p>']
 def entry(x,history=False):
     return '<article><a href="'+html.escape(x['url'],quote=True)+'">'+html.escape(x['title'])+'</a><p>'+html.escape(x['summary'])+'</p><small>'+x['date']+' | '+x['category']+' | '+str(x['age_days'])+' dagar | '+html.escape(', '.join(x['pairs']) or 'Generell FX-analys')+'</small></article>'
 for bank in DOMAINS:
-    parts.append('<section><h2>'+html.escape(bank)+'</h2><p>'+html.escape(status[bank])+'</p>')
+    parts.append('<section><h2>'+('Bank: ' if bank in ('ING','UBS','Deutsche Bank','SEB','OCBC Bank') else 'Fristående analyskälla: ')+html.escape(bank)+'</h2><p>'+html.escape(status[bank])+'</p>')
     for cat in LIMITS:
         subset=[x for x in current if x['bank']==bank and x['category']==cat]
         parts.append('<h3>'+cat+' (max '+str(LIMITS[cat])+' dagar)</h3>')
@@ -178,18 +182,18 @@ parts.append('</html>')
 (site/'latest.json').write_text(json.dumps({'updated':NOW.isoformat(),'watchlist':WATCH,'limits_days':LIMITS,'current':current,'history_this_run':historical,'unverified':unverified,'status':status},ensure_ascii=False,indent=2),encoding='utf-8')
 manual=os.getenv('GITHUB_EVENT_NAME')=='workflow_dispatch'
 if (manual or (NOW.weekday()<5 and NOW.hour==8)) and all(os.getenv(k) for k in ['SMTP_HOST','SMTP_USER','SMTP_PASSWORD','SMTP_FROM','REPORT_TO']):
-    msg=EmailMessage();msg['From']=os.environ['SMTP_FROM'];msg['To']=os.environ['REPORT_TO'];msg['Subject']='Forex Bankmonitor v11 '+NOW.strftime('%Y-%m-%d')
+    msg=EmailMessage();msg['From']=os.environ['SMTP_FROM'];msg['To']=os.environ['REPORT_TO'];msg['Subject']='Forex Bankmonitor v12 '+NOW.strftime('%Y-%m-%d')
     lines=['Aktuella FX-analyser (daglig 3, veckovis 10, långsiktig 30 dagar).','']
     for bank in DOMAINS:
-        lines.append(bank)
+        lines.append(('Bank: ' if bank in ('ING','UBS','Deutsche Bank','SEB','OCBC Bank') else 'Fristående: ')+bank)
         for cat in LIMITS:
             matches=[x for x in current if x['bank']==bank and x['category']==cat]
             lines.append(cat+':')
-            if not matches:lines.append('Ingen aktuell bankanalys tillgänglig.')
+            if not matches:lines.append('Ingen aktuell analys tillgänglig.')
             for x in matches:lines.extend([x['date']+' '+x['title'],x['url']])
         lines.append('')
     lines.append('Ej verifierade publikationer och historik finns på dashboarden.')
     msg.set_content('\n'.join(lines))
     with smtplib.SMTP(os.environ['SMTP_HOST'],int(os.getenv('SMTP_PORT','587')),timeout=30) as smtp:
         smtp.starttls();smtp.login(os.environ['SMTP_USER'],os.environ['SMTP_PASSWORD']);smtp.send_message(msg)
-print('Hybrid v11:',len(current),'current;',len(historical),'historical;',len(unverified),'unverified;',status)
+print('Hybrid v12:',len(current),'current;',len(historical),'historical;',len(unverified),'unverified;',status)
