@@ -1,4 +1,4 @@
-"""Forex Bankmonitor v13: 3/10/30-day freshness; verified and unverified separate."""
+"""Forex Bankmonitor v14: 3/10/30-day freshness; verified and unverified separate."""
 import os,re,json,html,logging,smtplib
 from io import BytesIO
 from pathlib import Path
@@ -18,15 +18,15 @@ WATCH=PAIRS+['DXY']
 LIMITS={'Daglig':3,'Veckovis':10,'Långsiktig':30}
 DOMAINS={'ING':['think.ing.com'],'UBS':['ubs.com'],'Deutsche Bank':['dbresearch.com','dbresearch.de'],'SEB':['research.sebgroup.com','sebgroup.com'],'OCBC Bank':['ocbc.com'],'ActionForex':['actionforex.com'],'FXStreet':['fxstreet.com']}
 QUERIES={'UBS':['site:ubs.com/global/en/wealthmanagement/insights/ forex currency daily','site:ubs.com/global/en/wealthmanagement/insights/ currency outlook'],
-'Deutsche Bank':['site:dbresearch.com foreign exchange FX dollar outlook','site:dbresearch.de forex currency research'],
-'SEB':['site:research.sebgroup.com/pdf/attachments/ Ögat valuta','site:sebgroup.com FX Pilot valutaprognos'],
-'OCBC Bank':['site:ocbc.com/group/research/ FX daily market outlook','site:ocbc.com/group/research/ FX weekly USD'],
-'ActionForex':['site:actionforex.com/technical-outlook/ EUR/USD Daily Outlook','site:actionforex.com/technical-outlook/ USD/JPY GBP/USD daily outlook'],
-'FXStreet':['site:fxstreet.com/analysis/ EUR/USD USD/JPY forex outlook','site:fxstreet.com/analysis/ dollar DXY currency analysis']}
+'Deutsche Bank':['site:dbresearch.com foreign exchange FX dollar outlook','site:dbresearch.de forex currency research','site:dbresearch.com SEK krona EUR/SEK USD/SEK outlook'],
+'SEB':['site:research.sebgroup.com/pdf/attachments/ Ögat valuta','site:sebgroup.com FX Pilot valutaprognos','site:sebgroup.com EUR/SEK USD/SEK krona outlook'],
+'OCBC Bank':['site:ocbc.com/group/research/ FX daily market outlook','site:ocbc.com/group/research/ FX weekly USD','site:ocbc.com/group/research/ DXY dollar index'],
+'ActionForex':['site:actionforex.com/technical-outlook/ EUR/USD Daily Outlook','site:actionforex.com/technical-outlook/ USD/JPY GBP/USD daily outlook','site:actionforex.com/contributors/technical-analysis/ NZD/USD outlook'],
+'FXStreet':['site:fxstreet.com/analysis/ EUR/USD USD/JPY forex outlook','site:fxstreet.com/analysis/ dollar DXY currency analysis','site:fxstreet.com/analysis/ DXY US Dollar Index outlook']}
 MONTH={'januari':1,'februari':2,'mars':3,'april':4,'maj':5,'juni':6,'juli':7,'augusti':8,'september':9,'oktober':10,'november':11,'december':12}
 FX=re.compile(r'\b(?:FX|forex|foreign exchange|currency|currencies|exchange rate|exchange rates|valuta\w*|kronan|växelkurs\w*|dollar outlook|Ögat|FX Pilot)\b',re.I)
 EXCLUDE=re.compile(r'\b(?:FX Networks|TV shows|watch episodes|streaming|movies|television)\b',re.I)
-SESSION=requests.Session();SESSION.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/13)'})
+SESSION=requests.Session();SESSION.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/14)'})
 SESSION.mount('https://',HTTPAdapter(max_retries=Retry(total=2,connect=2,read=2,backoff_factor=1,status_forcelist=[429,500,502,503,504])))
 def host_ok(bank,url):
     p=urlparse(url);h=(p.hostname or '').lower()
@@ -146,19 +146,45 @@ def discover(bank):
         # Deduplicate before limiting; no search-index dates used.
         return list({x['url']:x for x in hits}.values())[:100],[]
     if bank!='ING':return brave(bank)
-    index='https://think.ing.com/articles/'
+    index='https://think.ing.com/market/fx/'
     r,error=fetch(index)
     if error:return [],['ING index '+error]
     soup=BeautifulSoup(r.content,'html.parser');hits=[]
     for a in soup.select('a[href]'):
         url=urljoin(index,a['href']).split('#')[0]
-        if host_ok(bank,url) and any(p in urlparse(url).path for p in ['/articles/fx-daily-','/articles/fx-outlook-']):
+        if host_ok(bank,url) and ('/articles/' in urlparse(url).path) and (fx_related(a.get_text(' ',strip=True),'') or 'fx-' in urlparse(url).path):
             hits.append({'url':url,'title':a.get_text(' ',strip=True),'snippet':''})
     return hits,[]
+def targeted(bank):
+    if bank not in ('ActionForex','ING','SEB','FXStreet'):return [],[]
+    key=os.getenv('BRAVE_SEARCH_API_KEY')
+    if not key:return [],['targeted search skipped: no API key']
+    searches={
+      'ActionForex':['site:actionforex.com/contributors/technical-analysis/ "NZD/USD"'],
+      'ING':['site:think.ing.com/articles/ "EUR/SEK" "USD/SEK"','site:think.ing.com/articles/ "DXY"'],
+      'SEB':['site:sebgroup.com "EUR/SEK" "USD/SEK" valuta'],
+      'FXStreet':['site:fxstreet.com/analysis/ "DXY" "US Dollar Index"']}
+    found=[];issues=[]
+    for q in searches[bank]:
+        try:
+            r=SESSION.get('https://api.search.brave.com/res/v1/web/search',
+               headers={'X-Subscription-Token':key,'Accept':'application/json'},
+               params={'q':q,'count':10,'freshness':'pm'},timeout=25)
+            r.raise_for_status()
+            for hit in r.json().get('web',{}).get('results',[]):
+                url=hit.get('url','');title=BeautifulSoup(hit.get('title',''),'html.parser').get_text(' ',strip=True)
+                snippet=BeautifulSoup(hit.get('description',''),'html.parser').get_text(' ',strip=True)
+                if host_ok(bank,url) and fx_related(title,snippet):
+                    found.append({'url':url,'title':title,'snippet':snippet})
+        except (requests.RequestException,ValueError,TypeError) as exc:
+            issues.append('targeted Brave '+type(exc).__name__)
+    return found,issues
 current=[];historical=[];unverified=[];status={}
 for bank in DOMAINS:
-    hits,issues=discover(bank);seen=set()
-    for hit in hits[:100 if bank=='ActionForex' else 22]:
+    hits,issues=discover(bank)
+    extra,extra_issues=targeted(bank)
+    hits+=extra;issues+=extra_issues;seen=set()
+    for hit in hits[:120 if bank=='ActionForex' else 45]:
         url=hit['url']
         if url in seen:continue
         seen.add(url)
@@ -181,16 +207,18 @@ for bank in DOMAINS:
         selected.update(x['url'] for x in candidates[:2])
 current=[x for x in current if x['url'] in selected]
 coverage={pair:{'count':sum(pair in x['pairs'] for x in current),
-                'sources':sorted({x['bank'] for x in current if pair in x['pairs']})} for pair in WATCH}
+                'sources':sorted({x['bank'] for x in current if pair in x['pairs']}),
+                'latest_date':max((x['date'] for x in current if pair in x['pairs']),default=None),
+                'articles':[{'title':x['title'],'url':x['url'],'date':x['date'],'source':x['bank'],'category':x['category']} for x in sorted((y for y in current if pair in y['pairs']),key=lambda z:z['date'],reverse=True)]} for pair in WATCH}
 for bank in DOMAINS:
     a=sum(x['bank']==bank for x in current)
     status[bank]=re.sub(r'^\d+ aktuella',str(a)+' aktuella',status[bank])
 site=Path('site');site.mkdir(exist_ok=True)
 css='body{font:16px system-ui;max-width:1050px;margin:auto;padding:24px;background:#f4f7fb;color:#1c2c45}section{background:white;border-radius:12px;padding:20px;margin:18px 0}article{padding:12px 0;border-top:1px solid #ddd}a{color:#0754a3}.warn{background:#fff3df;padding:12px;border-radius:8px}small{color:#555}table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #ddd;text-align:left}'
-parts=['<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v13</title><style>'+css+'</style><h1>Forex Bankmonitor v13</h1><p>Bevakar '+html.escape(', '.join(WATCH))+'</p><p>Daglig: 3 dagar | Veckovis: 10 dagar | Långsiktig: 30 dagar.</p><p class="warn">Ej verifierade sökträffar är inte bankprognoser. Datum kommer från publikationer, inte sökindex.</p>']
-parts.append('<section><h2>Täckning per valutapar</h2><table><tr><th>Valutapar</th><th>Aktuella</th><th>Källor</th></tr>')
+parts=['<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v14</title><style>'+css+'</style><h1>Forex Bankmonitor v14</h1><p>Bevakar '+html.escape(', '.join(WATCH))+'</p><p>Daglig: 3 dagar | Veckovis: 10 dagar | Långsiktig: 30 dagar.</p><p class="warn">Ej verifierade sökträffar är inte bankprognoser. Datum kommer från publikationer, inte sökindex.</p>']
+parts.append('<section><h2>Täckning per valutapar</h2><table><tr><th>Valutapar</th><th>Aktuella</th><th>Källor</th><th>Senaste</th><th>Artiklar</th></tr>')
 for pair,info in coverage.items():
-    parts.append('<tr><td>'+html.escape(pair)+'</td><td>'+str(info['count'])+'</td><td>'+html.escape(', '.join(info['sources']) or 'Ingen aktuell analys')+'</td></tr>')
+    parts.append('<tr><td>'+html.escape(pair)+'</td><td>'+str(info['count'])+'</td><td>'+html.escape(', '.join(info['sources']) or 'Ingen aktuell analys')+'</td><td>'+html.escape(info['latest_date'] or '-')+'</td><td>'+''.join('<a href=\"'+html.escape(a['url'],quote=True)+'\">'+html.escape(a['title'])+'</a> ('+html.escape(a['source'])+')<br>' for a in info['articles'])+'</td></tr>')
 parts.append('</table></section>')
 def entry(x,history=False):
     return '<article><a href="'+html.escape(x['url'],quote=True)+'">'+html.escape(x['title'])+'</a><p>'+html.escape(x['summary'])+'</p><small>'+x['date']+' | '+x['category']+' | '+str(x['age_days'])+' dagar | '+html.escape(', '.join(x['pairs']) or 'Generell FX-analys')+'</small></article>'
@@ -216,7 +244,7 @@ parts.append('</html>')
 (site/'latest.json').write_text(json.dumps({'updated':NOW.isoformat(),'watchlist':WATCH,'limits_days':LIMITS,'current':current,'history_this_run':historical,'unverified':unverified,'status':status,'coverage':coverage},ensure_ascii=False,indent=2),encoding='utf-8')
 manual=os.getenv('GITHUB_EVENT_NAME')=='workflow_dispatch'
 if (manual or (NOW.weekday()<5 and NOW.hour==8)) and all(os.getenv(k) for k in ['SMTP_HOST','SMTP_USER','SMTP_PASSWORD','SMTP_FROM','REPORT_TO']):
-    msg=EmailMessage();msg['From']=os.environ['SMTP_FROM'];msg['To']=os.environ['REPORT_TO'];msg['Subject']='Forex Bankmonitor v13 '+NOW.strftime('%Y-%m-%d')
+    msg=EmailMessage();msg['From']=os.environ['SMTP_FROM'];msg['To']=os.environ['REPORT_TO'];msg['Subject']='Forex Bankmonitor v14 '+NOW.strftime('%Y-%m-%d')
     lines=['Aktuella FX-analyser (daglig 3, veckovis 10, långsiktig 30 dagar).','']
     for bank in DOMAINS:
         lines.append(('Bank: ' if bank in ('ING','UBS','Deutsche Bank','SEB','OCBC Bank') else 'Fristående: ')+bank)
@@ -230,4 +258,4 @@ if (manual or (NOW.weekday()<5 and NOW.hour==8)) and all(os.getenv(k) for k in [
     msg.set_content('\n'.join(lines))
     with smtplib.SMTP(os.environ['SMTP_HOST'],int(os.getenv('SMTP_PORT','587')),timeout=30) as smtp:
         smtp.starttls();smtp.login(os.environ['SMTP_USER'],os.environ['SMTP_PASSWORD']);smtp.send_message(msg)
-print('Hybrid v13:',len(current),'current;',len(historical),'historical;',len(unverified),'unverified;',status)
+print('Hybrid v14:',len(current),'current;',len(historical),'historical;',len(unverified),'unverified;',status)
