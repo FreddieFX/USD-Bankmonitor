@@ -1,4 +1,4 @@
-"""Forex Bankmonitor v15: 12 pairs, fast source discovery, verified dates, no AI."""
+"""Forex Bankmonitor v16: 12 pairs, fast source discovery, verified dates, no AI."""
 import os,re,json,html,time,logging,smtplib
 from pathlib import Path
 from datetime import datetime,date
@@ -26,7 +26,7 @@ QUERIES={
  'FXStreet':['site:fxstreet.com/analysis/ forex EUR/USD USD/JPY'],
  'ActionForex':['site:actionforex.com/contributors/technical-analysis/ "NZD/USD"']}
 FX=re.compile(r'\b(?:FX|forex|foreign exchange|currenc\w*|valuta\w*|krona\w*|kronan|växelkurs\w*|dollar|outlook|technical)\b',re.I)
-SESSION=requests.Session();SESSION.headers['User-Agent']='Mozilla/5.0 (compatible; ForexBankmonitor/15)'
+SESSION=requests.Session();SESSION.headers['User-Agent']='Mozilla/5.0 (compatible; ForexBankmonitor/16)'
 METRICS={};CACHE={}
 def allowed(source,url):
  p=urlparse(url)
@@ -169,30 +169,66 @@ coverage={pair:{'count':sum(pair in x['pairs'] for x in current),'sources':sorte
  'articles':[{'title':x['title'],'url':x['url'],'date':x['date'],'source':x['bank'],'category':x['category']} for x in current if pair in x['pairs']]} for pair in PAIRS}
 site=Path('site');site.mkdir(exist_ok=True)
 esc=html.escape
-css='body{font:16px system-ui;max-width:1100px;margin:auto;padding:20px;background:#f4f7fb;color:#223}section{background:white;padding:20px;border-radius:12px;margin:18px 0}article{border-top:1px solid #ddd;padding:10px}table{border-collapse:collapse;width:100%}td,th{padding:8px;border-bottom:1px solid #ddd;text-align:left}a{color:#0754a3}'
-parts=['<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v15</title><style>'+css+'</style><h1>Forex Bankmonitor v15</h1><p>12 valutapar. Daglig 3, veckovis 10, långsiktig 30 dagar. Ej verifierade sökträffar är inte verifierade prognoser.</p>']
-parts.append('<section><h2>Täckning per valutapar</h2><table><tr><th>Valutapar</th><th>Aktuella</th><th>Källor</th><th>Senaste</th><th>Analyser</th></tr>')
-for pair,info in coverage.items():
- links='<br>'.join('<a href="'+esc(x['url'],quote=True)+'">'+esc(x['title'])+'</a>' for x in info['articles'])
- parts.append('<tr><td>'+esc(pair)+'</td><td>'+str(info['count'])+'</td><td>'+esc(', '.join(info['sources']) or '-')+'</td><td>'+esc(info['latest_date'] or '-')+'</td><td>'+links+'</td></tr>')
-parts.append('</table></section>')
-for source in SOURCES:
- parts.append('<section><h2>'+esc(('Bank: ' if source in BANKS else 'Fristående: ')+source)+'</h2><p>'+esc(status[source])+'</p>')
- for label,items in [('Aktuella',current),('Historiska',historical),('Ej verifierade',unverified)]:
-  parts.append('<h3>'+label+'</h3>')
-  subset=[x for x in items if x['bank']==source]
-  if not subset:parts.append('<p>Inga poster.</p>')
-  for x in subset:
-   parts.append('<article><a href="'+esc(x['url'],quote=True)+'">'+esc(x['title'])+'</a><p>'+esc(x.get('summary') or x.get('snippet') or '')+'</p><small>'+esc(x.get('date') or 'Datum ej verifierat')+' | '+esc(', '.join(x.get('pairs',[])) or 'Ej kopplat till specifikt valutapar')+'</small></article>')
+css="""
+:root{color-scheme:light}*{box-sizing:border-box}body{margin:0;background:#f3f6fb;color:#182d45;font:15px/1.55 system-ui,Segoe UI,sans-serif}
+header{background:linear-gradient(120deg,#0b3154,#12667b);color:white;padding:36px max(22px,calc((100vw - 1160px)/2))}
+header h1{margin:0;font-size:2rem}header p{opacity:.9;margin-bottom:0}
+main{max-width:1160px;margin:auto;padding:24px 18px 50px}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px;margin:0 0 26px}
+.stat,.pair-card,.panel{background:white;border:1px solid #e0e7f0;border-radius:14px;box-shadow:0 2px 9px #1232;padding:20px}
+.stat strong{display:block;font-size:1.7rem;color:#0c526f}.stat span{color:#52657b}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(315px,1fr));gap:16px}
+.pair-card{scroll-margin-top:16px}.pair-card h3{font-size:1.35rem;margin:0}.pair-head{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.badge{border-radius:999px;padding:4px 10px;font-size:.78rem;font-weight:700;white-space:nowrap}.ok{background:#d9f6e8;color:#075d39}.missing{background:#fff0d7;color:#8b5100}
+.meta{color:#58697b;font-size:.88rem;margin:8px 0 14px}.analysis{border-top:1px solid #e7ecf3;padding:13px 0}.analysis a{font-weight:650;color:#07669b;text-decoration:none}.analysis a:hover{text-decoration:underline}
+.analysis small{display:block;color:#657489;margin-top:4px}.empty{background:#f8fafc;padding:13px;border-radius:9px;color:#56677a}
+.panel{margin-top:24px}.panel h2{margin-top:0}details{padding:10px 0;border-top:1px solid #e6edf3}summary{cursor:pointer;font-weight:650}
+.list-item{padding:9px 0;border-bottom:1px solid #edf0f5}.list-item a{color:#086494}.list-item small{display:block;color:#667}
+footer{color:#64758a;margin:28px 0 0;font-size:.9rem}nav a{display:inline-block;color:white;border:1px solid #8cb9c7;border-radius:8px;padding:4px 9px;margin:5px 5px 0 0;text-decoration:none}
+@media(max-width:600px){header{padding:26px 18px}.grid{grid-template-columns:1fr}.pair-card{padding:16px}}
+"""
+parts=['<!doctype html><html lang="sv"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v16</title><style>'+css+'</style></head><body>']
+parts.append('<header><h1>Forex Bankmonitor</h1><p>12 valutapar | Senast uppdaterad '+esc(NOW.strftime('%Y-%m-%d %H:%M'))+' (Stockholm)</p><nav>')
+for pair in PAIRS:parts.append('<a href="#'+pair.replace('/','-')+'">'+esc(pair)+'</a>')
+parts.append('</nav></header><main>')
+covered=sum(bool(coverage[p]['count']) for p in PAIRS)
+parts.append('<div class="stats">')
+for value,label in [(covered,'Valutapar med aktuella analyser'),(len(PAIRS)-covered,'Valutapar utan aktuell analys'),(len(current),'Verifierade analyser'),(len(unverified),'Ej verifierade sökträffar')]:
+ parts.append('<div class="stat"><strong>'+str(value)+'</strong><span>'+esc(label)+'</span></div>')
+parts.append('</div><h2>Analyser per valutapar</h2><div class="grid">')
+for pair in PAIRS:
+ info=coverage[pair]
+ articles=sorted((x for x in current if pair in x['pairs']),key=lambda x:x['date'],reverse=True)
+ parts.append('<section class="pair-card" id="'+pair.replace('/','-')+'"><div class="pair-head"><h3>'+esc(pair)+'</h3><span class="badge '+('ok' if articles else 'missing')+'">'+(str(len(articles))+' aktuella' if articles else 'Saknar analys')+'</span></div>')
+ parts.append('<p class="meta">Senaste: '+esc(info['latest_date'] or 'Ingen')+' | Källor: '+esc(', '.join(info['sources']) or 'Inga')+'</p>')
+ if not articles:parts.append('<p class="empty">Ingen aktuell verifierad analys tillgänglig för detta valutapar.</p>')
+ for x in articles:
+  parts.append('<div class="analysis"><a href="'+esc(x['url'],quote=True)+'" target="_blank" rel="noopener noreferrer">'+esc(x['title'])+'</a><small>'+esc(x['bank'])+' · '+esc(x['date'])+' · '+esc(x['category'])+' · '+str(x['age_days'])+' dagar gammal</small></div>')
  parts.append('</section>')
-parts.append('<section><h2>Prestanda</h2><ul>')
-for source,m in METRICS.items():parts.append('<li>'+esc(source)+': '+str(m['seconds'])+' sekunder, '+str(m['checked'])+' kontrollerade länkar</li>')
-parts.append('</ul></section></html>')
+parts.append('</div><section class="panel"><h2>Identifierade men ej verifierade publikationer</h2><p>Dessa är endast sökträffar. Innehåll och datum har inte verifierats och räknas inte som aktuella analyser.</p>')
+for source in SOURCES:
+ hits=[x for x in unverified if x['bank']==source]
+ if not hits:continue
+ parts.append('<details><summary>'+esc(source)+' ('+str(len(hits))+')</summary>')
+ for x in hits:
+  parts.append('<div class="list-item"><a href="'+esc(x['url'],quote=True)+'" target="_blank" rel="noopener noreferrer">'+esc(x['title'])+'</a><small>'+esc(x.get('reason') or 'Ej verifierad')+'</small></div>')
+ parts.append('</details>')
+parts.append('</section><section class="panel"><h2>Historiska analyser</h2><p>Äldre rapporter visas separat och räknas inte som aktuella.</p>')
+for source in SOURCES:
+ hits=[x for x in historical if x['bank']==source]
+ if not hits:continue
+ parts.append('<details><summary>'+esc(source)+' ('+str(len(hits))+')</summary>')
+ for x in hits:
+  parts.append('<div class="list-item"><a href="'+esc(x['url'],quote=True)+'" target="_blank" rel="noopener noreferrer">'+esc(x['title'])+'</a><small>'+esc(x['date'])+' · '+esc(x['category'])+'</small></div>')
+ parts.append('</details>')
+parts.append('</section><section class="panel"><h2>Källstatus och prestanda</h2>')
+for source,m in METRICS.items():
+ parts.append('<details><summary>'+esc(source)+' · '+str(m['seconds'])+' sekunder · '+str(m['checked'])+' kontrollerade länkar</summary><p>'+esc(status[source])+'</p></details>')
+parts.append('</section><footer>Publiceringsdatum styr aktualitet: daglig 3 dagar, veckovis 10 dagar, långsiktig 30 dagar. Detta är en källöversikt, inte investeringsrådgivning.</footer></main></body></html>')
 (site/'index.html').write_text('\n'.join(parts),encoding='utf-8')
 (site/'latest.json').write_text(json.dumps({'updated':NOW.isoformat(),'watchlist':PAIRS,'limits_days':LIMITS,'current':current,'history_this_run':historical,'unverified':unverified,'coverage':coverage,'status':status,'performance':METRICS},ensure_ascii=False,indent=2),encoding='utf-8')
 manual=os.getenv('GITHUB_EVENT_NAME')=='workflow_dispatch'
 if (manual or (NOW.weekday()<5 and NOW.hour==8)) and all(os.getenv(k) for k in ['SMTP_HOST','SMTP_USER','SMTP_PASSWORD','SMTP_FROM','REPORT_TO']):
- msg=EmailMessage();msg['From']=os.environ['SMTP_FROM'];msg['To']=os.environ['REPORT_TO'];msg['Subject']='Forex Bankmonitor v15 '+NOW.strftime('%Y-%m-%d')
+ msg=EmailMessage();msg['From']=os.environ['SMTP_FROM'];msg['To']=os.environ['REPORT_TO'];msg['Subject']='Forex Bankmonitor v16 '+NOW.strftime('%Y-%m-%d')
  lines=['Aktuella verifierade FX-analyser. 12 valutapar.','']
  for pair in PAIRS:
   lines.append(pair+':')
@@ -204,5 +240,5 @@ if (manual or (NOW.weekday()<5 and NOW.hour==8)) and all(os.getenv(k) for k in [
  msg.set_content('\n'.join(lines))
  with smtplib.SMTP(os.environ['SMTP_HOST'],int(os.getenv('SMTP_PORT','587')),timeout=25) as smtp:
   smtp.starttls();smtp.login(os.environ['SMTP_USER'],os.environ['SMTP_PASSWORD']);smtp.send_message(msg)
-print('Hybrid v15:',len(current),'current;',len(historical),'historical;',len(unverified),'unverified;',status)
-print('Performance v15:',METRICS)
+print('Hybrid v16:',len(current),'current;',len(historical),'historical;',len(unverified),'unverified;',status)
+print('Performance v16:',METRICS)
