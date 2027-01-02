@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forex Bankmonitor v18. Produces site/latest.json and site/index.html.
+"""Forex Bankmonitor v19. Produces site/latest.json and site/index.html.
 No SMTP here: keep v17 email_report.py and workflow unchanged.
 """
 import os,re,json,time,html,logging,datetime as dt
@@ -32,7 +32,7 @@ INDEX={
  'Westpac Australia':'https://www.westpaciq.com.au/economics',
  'RBC':'https://www.rbc.com/economics/',
 }
-SESSION=requests.Session();SESSION.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/18; personal research)'})
+SESSION=requests.Session();SESSION.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/19; personal research)'})
 CACHE={}; ARTICLES={}; UNVERIFIED={}; METRICS={}
 def get(url):
  if url in CACHE:return CACHE[url]
@@ -68,7 +68,7 @@ def extract(url,source):
  r=get(url)
  if not r or 'pdf' in r.headers.get('Content-Type','').lower():return None
  soup=BeautifulSoup(r.text,'html.parser')
- title=(soup.title.get_text(' ',strip=True) if soup.title else url.rsplit('/',1)[-1])[:190]
+ title=(soup.find('h1').get_text(' ',strip=True) if soup.find('h1') else (soup.title.get_text(' ',strip=True) if soup.title else url.rsplit('/',1)[-1]))[:190]
  for tag in soup(['script','style','nav','footer','header']):tag.decompose()
  body=soup.get_text(' ',strip=True)[:40000]
  pub=None
@@ -82,6 +82,11 @@ def extract(url,source):
    pub=date_from(t.get('datetime','')+' '+t.get_text(' ',strip=True))
    if pub:break
  if not pub:pub=date_from(url)
+ if not pub and source=='ActionForex':
+  m=re.search(r'\b([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}),\s*\d{2}:\d{2}\s*GMT',body[:1400])
+  if m:
+   try:pub=dt.datetime.strptime(' '.join(m.groups()),'%b %d %y').date()
+   except ValueError:pass
  if not pub:pub=date_from(body[:450])
  matched=pairs_in(title+' '+body[:16000])
  if source=='ActionForex' and not matched:matched=pairs_in(url)
@@ -103,15 +108,40 @@ def brave(q,limit=3):
  except Exception as e:logging.warning('Brave search failed: %s',str(e)[:90]);return []
 
 def collect_actionforex():
- # Preserve successful source, limit requests and match pair from original content.
+ """Read the per-pair ActionForex outlook indexes, not just a generic category.
+ Extract date from each article and limit to two recent articles per pair.
+ """
+ start=time.monotonic()
+ checked=0;discovered=0;accepted=0
  base='https://www.actionforex.com/category/technical-outlook/'
- r=get(base)
- if not r:return
- soup=BeautifulSoup(r.text,'html.parser');urls=[]
- for a in soup.select('a[href]'):
-  u=urljoin(base,a['href']);t=a.get_text(' ',strip=True)
-  if 'actionforex.com' in urlparse(u).netloc and ('outlook' in u or pairs_in(t)) and u!=base and u not in urls:urls.append(u)
- for u in urls[:35]:add(extract(u,'ActionForex'))
+ for pair in PAIRS:
+  slug=pair.replace('/','').lower()
+  index=urljoin(base,slug+'-outlook/')
+  r=get(index)
+  if not r:continue
+  soup=BeautifulSoup(r.text,'html.parser')
+  candidates=[]
+  for a in soup.select('a[href]'):
+   url=urljoin(index,a['href']);text=a.get_text(' ',strip=True)
+   path=urlparse(url).path.lower()
+   if ('actionforex.com' not in urlparse(url).netloc or
+       '/technical-outlook/' not in path or
+       slug+'-outlook/' not in path or
+       not re.search(r'daily (outlook|report)',text+' '+path,re.I)):
+    continue
+   if url not in candidates:candidates.append(url)
+  discovered+=len(candidates)
+  for url in candidates[:5]:
+   if accepted>=2*len(PAIRS):break
+   checked+=1
+   article=extract(url,'ActionForex')
+   if article and pair in article['pairs'] and article['age_days'] is not None and 0<=article['age_days']<=10:
+    # A single article may mention other pairs, but the dedicated index determines its main pair.
+    article['pairs']=[pair]
+    add(article);accepted+=1
+    if sum(1 for v in ARTICLES.values() if v['bank']=='ActionForex' and pair in v['pairs'])>=2:break
+  logging.info('ActionForex %s: candidates=%d, current=%d',pair,len(candidates),sum(1 for v in ARTICLES.values() if v['bank']=='ActionForex' and pair in v['pairs']))
+ METRICS['ActionForex']={'seconds':round(time.monotonic()-start,1),'checked':checked,'discovered':discovered,'accepted':accepted}
 
 def collect_source(name,domain,focus):
  started=time.monotonic();found=[]
@@ -156,8 +186,8 @@ def main():
   entries=[a for a in current if p in a['pairs']]
   links=''.join('<li><a href="'+esc(a['url'],quote=True)+'" target="_blank" rel="noopener">'+esc(a['title'])+'</a><br><small>'+esc(a['bank'])+' | '+esc(a['date'])+' | '+esc(a['category'])+'</small></li>' for a in entries)
   cards.append('<section class="card"><h2>'+esc(p)+'</h2><p class="'+('ok' if entries else 'missing')+'">'+(str(len(entries))+' aktuella analyser' if entries else 'Ingen aktuell verifierad analys')+'</p><ul>'+links+'</ul></section>')
- document='''<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Forex Bankmonitor v18</title><style>body{font:16px system-ui;background:#f2f5fa;color:#17263d;max-width:1120px;margin:auto;padding:24px}header{background:#122947;color:white;border-radius:16px;padding:25px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:15px;margin-top:20px}.card{background:white;border-radius:14px;padding:18px;box-shadow:0 2px 8px #ddd}.ok{color:#17633c}.missing{color:#946300}li{margin:12px 0}a{color:#1765a5}small{color:#54657c}</style><header><h1>Forex Bankmonitor v18</h1><p>10 valutapar · verifierade originaldatum · ingen AI-analys</p><p>Uppdaterad: '''+esc(data['updated'])+'''</p><p>'''+str(len(current))+''' aktuella · '''+str(len(historical))+''' historiska · '''+str(len(UNVERIFIED))+''' ej verifierade</p></header><main class="grid">'''+''.join(cards)+'''</main><details><summary>Historiska och ej verifierade</summary><p>Historiska: '''+str(len(historical))+'''. Ej verifierade: '''+str(len(UNVERIFIED))+'''. <a href="latest.json">Visa JSON</a></p></details></html>'''
+ document='''<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Forex Bankmonitor v19</title><style>body{font:16px system-ui;background:#f2f5fa;color:#17263d;max-width:1120px;margin:auto;padding:24px}header{background:#122947;color:white;border-radius:16px;padding:25px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:15px;margin-top:20px}.card{background:white;border-radius:14px;padding:18px;box-shadow:0 2px 8px #ddd}.ok{color:#17633c}.missing{color:#946300}li{margin:12px 0}a{color:#1765a5}small{color:#54657c}</style><header><h1>Forex Bankmonitor v19</h1><p>10 valutapar · verifierade originaldatum · ingen AI-analys</p><p>Uppdaterad: '''+esc(data['updated'])+'''</p><p>'''+str(len(current))+''' aktuella · '''+str(len(historical))+''' historiska · '''+str(len(UNVERIFIED))+''' ej verifierade</p></header><main class="grid">'''+''.join(cards)+'''</main><details><summary>Historiska och ej verifierade</summary><p>Historiska: '''+str(len(historical))+'''. Ej verifierade: '''+str(len(UNVERIFIED))+'''. <a href="latest.json">Visa JSON</a></p></details></html>'''
  with open('site/index.html','w',encoding='utf-8') as f:f.write(document)
- print('Hybrid v18:',len(current),'current;',len(historical),'historical;',len(UNVERIFIED),'unverified')
- print('Performance v18:',METRICS,'total seconds',round(time.monotonic()-t,1))
+ print('Hybrid v19:',len(current),'current;',len(historical),'historical;',len(UNVERIFIED),'unverified')
+ print('Performance v19:',METRICS,'total seconds',round(time.monotonic()-t,1))
 if __name__=='__main__':main()
