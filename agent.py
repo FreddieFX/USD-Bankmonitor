@@ -15,7 +15,7 @@ PAIRS=['EUR/USD','GBP/USD','USD/JPY','USD/CHF','USD/CAD','AUD/USD','EUR/GBP','EU
 BANKS={'ING':('think.ing.com',None),'UBS':('ubs.com',None),'Deutsche Bank':('dbresearch.com',None),'SEB':('sebgroup.com',None),'OCBC Bank':('ocbc.com',None),'FXStreet':('fxstreet.com',None),'RBC':('rbc.com','USD/CAD'),'MUFG':('mufgresearch.com','USD/JPY EUR/JPY'),'Westpac Australia':('westpaciq.com.au','AUD/USD'),'Barclays':('barclays.com','GBP/USD'),'NatWest':('natwest.com','GBP/USD'),'Lloyds Bank':('lloydsbank.com','GBP/USD')}
 INDEX={'MUFG':'https://www.mufgresearch.com/fx/','RBC':'https://www.rbc.com/economics/','Westpac Australia':'https://www.westpaciq.com.au/economics'}
 NZBANKS={}
-SESSION=requests.Session();SESSION.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/19.4)'})
+SESSION=requests.Session();SESSION.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/19.5)'})
 CACHE={};ARTICLES={};UNVERIFIED={};PERFORMANCE={}
 def fetch(url,timeout=(3,7)):
  if url in CACHE:return CACHE[url]
@@ -104,6 +104,7 @@ def actionforex():
  PERFORMANCE['ActionForex']={'seconds':round(time.monotonic()-start,1),'checked':total['checked'],'discovered':total['discovered'],'accepted':total['accepted'],'per_pair':per}
 def existing_banks():
  for bank,(domain,focus) in BANKS.items():
+  if bank=='MUFG':continue
   start=time.monotonic();urls=[]
   if bank in INDEX:
    r=fetch(INDEX[bank])
@@ -125,8 +126,53 @@ def existing_banks():
    elif reason:UNVERIFIED[u]={'bank':bank,'url':u,'title':u.rsplit('/',1)[-1],'reason':reason}
   PERFORMANCE[bank]={'seconds':round(time.monotonic()-start,1),'discovered':len(urls),'checked':checked}
 
+def mufg_focus():
+ """Read latest MUFG FX publications; verify source date and actual pair references.
+ Avoid generic site navigation and prioritize FX Daily, FX Weekly and JPY Weekly.
+ """
+ from urllib.parse import unquote
+ start=time.monotonic();stats=Counter();urls=[]
+ index='https://www.mufgresearch.com/fx/'
+ r=fetch(index)
+ if r:
+  soup=BeautifulSoup(r.text,'html.parser')
+  for a in soup.select('a[href]'):
+   u=urljoin(index,a['href']);path=urlparse(u).path.lower()
+   if urlparse(u).netloc not in ('www.mufgresearch.com','mufgresearch.com'):continue
+   if not re.search(r'/fx/(fx-daily-snapshot|fx-weekly|jpy-weekly)-',path):continue
+   if u not in urls:urls.append(u)
+ else:stats['index_unavailable']+=1
+ # Brave supplements missing index links; source article still required.
+ for q in ('site:mufgresearch.com/fx/ "USD/JPY" "JPY Weekly"',
+           'site:mufgresearch.com/fx/ "EUR/JPY" "FX Weekly"',
+           'site:mufgresearch.com/fx/ "JPY" "FX Daily Snapshot"'):
+  for hit in brave(q,4):
+   u=hit.get('url','');path=urlparse(u).path.lower()
+   if urlparse(u).netloc in ('www.mufgresearch.com','mufgresearch.com') and re.search(r'/fx/(fx-daily-snapshot|fx-weekly|jpy-weekly)-',path) and u not in urls:urls.append(u)
+ # Prefer recent URL-dated articles, never treat the URL alone as proof of publication.
+ def priority(u):
+  d=parse_date(unquote(u))
+  return d or dt.date(1900,1,1)
+ urls.sort(key=priority,reverse=True)
+ stats['discovered']=len(urls)
+ for u in urls[:14]:
+  stats['checked']+=1
+  a,reason=article(u,'MUFG')
+  if a and set(a['pairs'])&{'USD/JPY','EUR/JPY'}:
+   a['pairs']=[p for p in a['pairs'] if p in ('USD/JPY','EUR/JPY')]
+   a['category']='Weekly' if re.search('weekly',url,re.I) else 'Daily'
+   add(a);stats['accepted']+=1
+   logging.info('MUFG ACCEPTED %s %s %s',a['date'],','.join(a['pairs']),u)
+  else:
+   why=reason or 'not_target_pair';stats[why]+=1
+   UNVERIFIED[u]={'bank':'MUFG','url':u,'title':u.rsplit('/',2)[-2], 'reason':why}
+   logging.info('MUFG REJECTED %s %s',why,u)
+ PERFORMANCE['MUFG']={'seconds':round(time.monotonic()-start,1),'discovered':stats['discovered'],
+  'checked':stats['checked'],'accepted':stats['accepted'],
+  'rejections':{k:v for k,v in stats.items() if k not in ('discovered','checked','accepted')}}
+
 def main():
- start=time.monotonic();actionforex();existing_banks()
+ start=time.monotonic();actionforex();existing_banks();mufg_focus()
  current=sorted((a for a in ARTICLES.values() if a['age_days']<=10),key=lambda a:a['date'],reverse=True)
  historical=sorted((a for a in ARTICLES.values() if a['age_days']>10),key=lambda a:a['date'],reverse=True)
  data={'updated':dt.datetime.now(dt.timezone.utc).isoformat(),'watchlist':PAIRS,'current':current,'historical':historical,'unverified':list(UNVERIFIED.values()),'performance':PERFORMANCE}
@@ -138,8 +184,8 @@ def main():
   status='Aktuella analyser' if arr else 'Ingen aktuell verifierad analys'
   links=''.join('<li><a href="'+esc(a['url'],quote=True)+'">'+esc(a['title'])+'</a><br><small>'+esc(a['bank'])+' | '+esc(a['date'])+'</small></li>' for a in arr)
   cards.append('<section class="card"><h2>'+esc(p)+'</h2><p>'+esc(status)+' ('+str(len(arr))+')</p><ul>'+links+'</ul></section>')
- page='''<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v19.4</title><style>body{font:16px system-ui;background:#f3f6fb;color:#152a43;max-width:1150px;margin:auto;padding:25px}header{background:#163353;color:white;border-radius:15px;padding:25px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:15px;margin-top:20px}.card{background:white;border-radius:12px;padding:18px;box-shadow:0 2px 7px #ddd}li{margin:10px 0}a{color:#1766aa}</style><header><h1>Forex Bankmonitor v19.4</h1><p>9 valutapar · '''+str(len(current))+''' aktuella · '''+str(len(historical))+''' historiska · '''+str(len(UNVERIFIED))+''' ej verifierade</p><p>'''+esc(data['updated'])+'''</p></header><main class="grid">'''+''.join(cards)+'''</main><p><a href="latest.json">Fullständig JSON-rapport</a></p></html>'''
+ page='''<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v19.5</title><style>body{font:16px system-ui;background:#f3f6fb;color:#152a43;max-width:1150px;margin:auto;padding:25px}header{background:#163353;color:white;border-radius:15px;padding:25px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:15px;margin-top:20px}.card{background:white;border-radius:12px;padding:18px;box-shadow:0 2px 7px #ddd}li{margin:10px 0}a{color:#1766aa}</style><header><h1>Forex Bankmonitor v19.5</h1><p>9 valutapar · '''+str(len(current))+''' aktuella · '''+str(len(historical))+''' historiska · '''+str(len(UNVERIFIED))+''' ej verifierade</p><p>'''+esc(data['updated'])+'''</p></header><main class="grid">'''+''.join(cards)+'''</main><p><a href="latest.json">Fullständig JSON-rapport</a></p></html>'''
  with open('site/index.html','w',encoding='utf-8') as f:f.write(page)
- print('Hybrid v19.4:',len(current),'current;',len(historical),'historical;',len(UNVERIFIED),'unverified')
- print('Performance v19.4:',PERFORMANCE,'total seconds',round(time.monotonic()-start,1))
+ print('Hybrid v19.5:',len(current),'current;',len(historical),'historical;',len(UNVERIFIED),'unverified')
+ print('Performance v19.5:',PERFORMANCE,'total seconds',round(time.monotonic()-start,1))
 if __name__=='__main__':main()
