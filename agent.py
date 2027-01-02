@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forex Bankmonitor v19.6.1. Preserves nine-pair ActionForex and adds recent MUFG focus."""
+"""Forex Bankmonitor v19.7. Preserves nine-pair ActionForex and adds recent MUFG focus."""
 import os,re,json,time,html,logging,datetime as dt
 from urllib.parse import urlparse,urljoin
 from io import BytesIO
@@ -10,11 +10,11 @@ from pypdf import PdfReader
 logging.basicConfig(level=logging.INFO,format='%(levelname)s %(message)s')
 TODAY=dt.datetime.now(dt.timezone.utc).date()
 PAIRS=['EUR/USD','GBP/USD','USD/JPY','USD/CHF','USD/CAD','AUD/USD','EUR/GBP','EUR/JPY','GBP/JPY']
-BANKS={'ING':'think.ing.com','UBS':'ubs.com','Deutsche Bank':'dbresearch.com','SEB':'sebgroup.com','OCBC Bank':'ocbc.com','FXStreet':'fxstreet.com','RBC':'rbc.com','Westpac Australia':'westpaciq.com.au','Barclays':'barclays.com','NatWest':'natwest.com','Lloyds Bank':'lloydsbank.com'}
+BANKS={'ING':'think.ing.com','UBS':'ubs.com','Deutsche Bank':'dbresearch.com','SEB':'sebgroup.com','OCBC Bank':'ocbc.com','FXStreet':'fxstreet.com','Barclays':'barclays.com','NatWest':'natwest.com','Lloyds Bank':'lloydsbank.com'}
 FOCUS={'RBC':'USD/CAD','Westpac Australia':'AUD/USD','Barclays':'GBP/USD','NatWest':'GBP/USD','Lloyds Bank':'GBP/USD'}
-INDEX={'RBC':'https://www.rbc.com/economics/','Westpac Australia':'https://www.westpaciq.com.au/economics'}
+INDEX={}
 MUFG_INDEX='https://www.mufgresearch.com/fx/'
-S=requests.Session();S.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/19.6.1)'})
+S=requests.Session();S.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/19.7)'})
 CACHE={};ARTICLES={};UNVERIFIED={};PERFORMANCE={}
 def fetch(url,timeout=(3,7)):
  if url in CACHE:return CACHE[url]
@@ -166,8 +166,56 @@ def mufg_focus():
  current=sum(a['age_days']<=10 for a in accepted)
  PERFORMANCE['MUFG']={'seconds':round(time.monotonic()-start,1),'discovered':len(candidates),'checked':checked,'accepted':len(accepted),'current':current,'historical':len(accepted)-current,'latest_verified_date':latest,'rejections':dict(reasons)}
  logging.info('MUFG latest_verified_date=%s current=%d historical=%d',latest,current,len(accepted)-current)
+def rbc_westpac_focus():
+ """Date-prioritized RBC USD/CAD and Westpac Australia AUD/USD collection."""
+ sources={
+  'RBC':{'domain':'rbc.com','pair':'USD/CAD','index':'https://www.rbc.com/economics/','queries':['site:rbc.com/economics/ USD/CAD currency outlook','site:rbc.com/economics/ Canadian dollar US dollar FX forecast']},
+  'Westpac Australia':{'domain':'westpaciq.com.au','pair':'AUD/USD','index':'https://www.westpaciq.com.au/economics','queries':['site:westpaciq.com.au/economics/ AUD/USD FX outlook','site:westpaciq.com.au/economics/ Australian dollar US dollar markets','site:library.westpaciq.com.au AUD/USD Westpac economics']}
+ }
+ for bank,cfg in sources.items():
+  start=time.monotonic();found={};rejected=Counter();accepted=[]
+  def collect(u,title='',date=None,source='index'):
+   if not u or not u.startswith('https://'):return
+   host=urlparse(u).netloc.lower()
+   if bank=='RBC':valid=host=='rbc.com' or host.endswith('.rbc.com')
+   else:valid=host=='westpaciq.com.au' or host.endswith('.westpaciq.com.au')
+   if not valid:return
+   if not re.search(r'economics|currency|market|fx|outlook|financial|forecast|aud|cad',u+' '+title,re.I):return
+   u=u.split('#')[0];key=u.split('?')[0].rstrip('/')
+   if key==cfg['index'].rstrip('/'):return
+   date=date or parse_date(title) or parse_date(u)
+   rec=found.setdefault(key,{'url':u,'title':title,'date':date,'source':source})
+   if date and (not rec['date'] or date>rec['date']):rec['date']=date
+  r=fetch(cfg['index'],timeout=(2,5))
+  if r:
+   soup=BeautifulSoup(r.text,'html.parser')
+   for a in soup.select('a[href]'):
+    u=urljoin(cfg['index'],a['href'])
+    context=a.parent.get_text(' ',strip=True)[:250] if a.parent else ''
+    collect(u,a.get_text(' ',strip=True),parse_date(context),'index')
+  else:rejected['index_unavailable']+=1
+  for query in cfg['queries']:
+   for hit in brave(query,8):collect(hit.get('url',''),hit.get('title',''),parse_date(hit.get('title','')),'brave')
+  ranked=sorted(found.values(),key=lambda x:(x['date'] or dt.date.min,x['source']=='index'),reverse=True)
+  for item in ranked[:12]:
+   u=item['url'];a,reason=article(u,bank)
+   if reason:
+    rejected[reason]+=1
+    UNVERIFIED[u]={'bank':bank,'url':u,'title':item['title'][:180] or u.rsplit('/',1)[-1],'reason':reason}
+    logging.info('%s REJECT %s %s',bank,reason,u)
+    continue
+   if cfg['pair'] not in a['pairs']:
+    rejected['not_target_pair']+=1;logging.info('%s REJECT not_target_pair %s',bank,u);continue
+   # Require target pair explicitly in article title or body, not only general AUD/CAD macro discussion.
+   a['pairs']=[cfg['pair']]
+   add(a);accepted.append(a)
+   logging.info('%s ACCEPT %s %s',bank,a['date'],u)
+  current=sum(a['age_days']<=10 for a in accepted)
+  PERFORMANCE[bank]={'seconds':round(time.monotonic()-start,1),'discovered':len(found),'checked':min(12,len(ranked)),'accepted':len(accepted),'current':current,'historical':len(accepted)-current,'latest_verified_date':max((a['date'] for a in accepted),default=None),'rejections':dict(rejected)}
+  logging.info('%s current=%s historical=%s latest_verified_date=%s',bank,current,len(accepted)-current,PERFORMANCE[bank]['latest_verified_date'])
+
 def main():
- start=time.monotonic();actionforex();existing_banks();mufg_focus()
+ start=time.monotonic();actionforex();existing_banks();mufg_focus();rbc_westpac_focus()
  current=sorted((a for a in ARTICLES.values() if a['age_days']<=10),key=lambda a:a['date'],reverse=True)
  historical=sorted((a for a in ARTICLES.values() if a['age_days']>10),key=lambda a:a['date'],reverse=True)
  data={'updated':dt.datetime.now(dt.timezone.utc).isoformat(),'watchlist':PAIRS,'current':current,'historical':historical,'unverified':list(UNVERIFIED.values()),'performance':PERFORMANCE}
@@ -178,8 +226,8 @@ def main():
   arr=[a for a in current if p in a['pairs']]
   links=''.join('<li><a href="'+esc(a['url'],quote=True)+'">'+esc(a['title'])+'</a><br><small>'+esc(a['bank'])+' | '+esc(a['date'])+'</small></li>' for a in arr)
   cards.append('<section class="card"><h2>'+esc(p)+'</h2><p>'+('Aktuella analyser' if arr else 'Ingen aktuell verifierad analys')+' ('+str(len(arr))+')</p><ul>'+links+'</ul></section>')
- page='<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v19.6.1</title><style>body{font:16px system-ui;background:#f3f6fb;color:#152a43;max-width:1150px;margin:auto;padding:25px}header{background:#163353;color:white;border-radius:15px;padding:25px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:15px;margin-top:20px}.card{background:white;border-radius:12px;padding:18px;box-shadow:0 2px 7px #ddd}li{margin:10px 0}a{color:#1766aa}</style><header><h1>Forex Bankmonitor v19.6.1</h1><p>9 valutapar · '+str(len(current))+' aktuella · '+str(len(historical))+' historiska · '+str(len(UNVERIFIED))+' ej verifierade</p><p>'+esc(data['updated'])+'</p></header><main class="grid">'+''.join(cards)+'</main><p><a href="latest.json">Fullständig JSON-rapport</a></p></html>'
+ page='<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v19.7</title><style>body{font:16px system-ui;background:#f3f6fb;color:#152a43;max-width:1150px;margin:auto;padding:25px}header{background:#163353;color:white;border-radius:15px;padding:25px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:15px;margin-top:20px}.card{background:white;border-radius:12px;padding:18px;box-shadow:0 2px 7px #ddd}li{margin:10px 0}a{color:#1766aa}</style><header><h1>Forex Bankmonitor v19.7</h1><p>9 valutapar · '+str(len(current))+' aktuella · '+str(len(historical))+' historiska · '+str(len(UNVERIFIED))+' ej verifierade</p><p>'+esc(data['updated'])+'</p></header><main class="grid">'+''.join(cards)+'</main><p><a href="latest.json">Fullständig JSON-rapport</a></p></html>'
  with open('site/index.html','w',encoding='utf-8') as f:f.write(page)
- print('Hybrid v19.6.1:',len(current),'current;',len(historical),'historical;',len(UNVERIFIED),'unverified')
- print('Performance v19.6.1:',PERFORMANCE,'total seconds',round(time.monotonic()-start,1))
+ print('Hybrid v19.7:',len(current),'current;',len(historical),'historical;',len(UNVERIFIED),'unverified')
+ print('Performance v19.7:',PERFORMANCE,'total seconds',round(time.monotonic()-start,1))
 if __name__=='__main__':main()
