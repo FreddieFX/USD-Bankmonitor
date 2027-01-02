@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forex Bankmonitor v19.6. Preserves nine-pair ActionForex and adds recent MUFG focus."""
+"""Forex Bankmonitor v19.6.1. Preserves nine-pair ActionForex and adds recent MUFG focus."""
 import os,re,json,time,html,logging,datetime as dt
 from urllib.parse import urlparse,urljoin
 from io import BytesIO
@@ -14,7 +14,7 @@ BANKS={'ING':'think.ing.com','UBS':'ubs.com','Deutsche Bank':'dbresearch.com','S
 FOCUS={'RBC':'USD/CAD','Westpac Australia':'AUD/USD','Barclays':'GBP/USD','NatWest':'GBP/USD','Lloyds Bank':'GBP/USD'}
 INDEX={'RBC':'https://www.rbc.com/economics/','Westpac Australia':'https://www.westpaciq.com.au/economics'}
 MUFG_INDEX='https://www.mufgresearch.com/fx/'
-S=requests.Session();S.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/19.6)'})
+S=requests.Session();S.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/19.6.1)'})
 CACHE={};ARTICLES={};UNVERIFIED={};PERFORMANCE={}
 def fetch(url,timeout=(3,7)):
  if url in CACHE:return CACHE[url]
@@ -25,13 +25,24 @@ def fetch(url,timeout=(3,7)):
  except Exception as e:
   logging.info('Unavailable %s: %s',url,str(e)[:100]);CACHE[url]=None;return None
 def parse_date(text):
+ """Restored ActionForex-friendly parsing plus MUFG URL date formats."""
  if not text:return None
- for pat,fmt in [(r'\b20\d{2}-\d{2}-\d{2}\b','%Y-%m-%d'),(r'\b\d{1,2}\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+20\d{2}\b','%d %B %Y'),(r'\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},?\s+20\d{2}\b','%B %d %Y'),(r'\b\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+20\d{2}\b','%d %b %Y'),(r'\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+20\d{2}\b','%b %d %Y')]:
-  m=re.search(pat,text,re.I)
-  if m:
-   try:return dt.datetime.strptime(re.sub(r'[,\s]+',' ',m.group()).strip(),fmt).date()
+ text=str(text)
+ for pattern,fmt in (
+  (r'\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}\b','%Y-%m-%d'),
+  (r'\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+20\d{2}\b','%b %d %Y'),
+  (r'\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{2}\b','%b %d %y'),
+  (r'\b\d{1,2}[- /](?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[- /]20\d{2}\b','%d %b %Y'),
+  (r'\b\d{1,2}[- /](?:January|February|March|April|May|June|July|August|September|October|November|December)[- /]20\d{2}\b','%d %B %Y'),
+ ):
+  m=re.search(pattern,text,re.I)
+  if not m:continue
+  raw=m.group() if fmt=='%Y-%m-%d' else re.sub(r'[,/\-]+',' ',m.group())
+  if fmt=='%Y-%m-%d':raw=raw.replace('/','-')
+  raw=re.sub(r'\s+',' ',raw).strip()
+  for variant in (raw,re.sub(r'\b([A-Za-z]{3})[a-z]+\b',r'\1',raw)):
+   try:return dt.datetime.strptime(variant,fmt).date()
    except ValueError:pass
- # MUFG URL slugs: 31-december-2026
  m=re.search(r'(\d{1,2})[-_](january|february|march|april|may|june|july|august|september|october|november|december)[-_](20\d{2})',text,re.I)
  if m:
   try:return dt.datetime.strptime(' '.join(m.groups()),'%d %B %Y').date()
@@ -60,8 +71,8 @@ def article(url,bank,main_pair=None):
     if date:break
   for t in soup(['script','style','nav','footer','header']):t.decompose()
   body=soup.get_text(' ',strip=True)[:16000]
-  if not date:date=parse_date(body[:700])
- if not date:date=parse_date(url)
+  if not date:date=parse_date(title+' '+body[:2000])
+ if not date:date=parse_date(title+' '+url)
  found=pairs(title) if bank=='ActionForex' else pairs(title+' '+body[:10000])
  if main_pair:
   if main_pair not in found:return None,'wrong_pair'
@@ -167,8 +178,8 @@ def main():
   arr=[a for a in current if p in a['pairs']]
   links=''.join('<li><a href="'+esc(a['url'],quote=True)+'">'+esc(a['title'])+'</a><br><small>'+esc(a['bank'])+' | '+esc(a['date'])+'</small></li>' for a in arr)
   cards.append('<section class="card"><h2>'+esc(p)+'</h2><p>'+('Aktuella analyser' if arr else 'Ingen aktuell verifierad analys')+' ('+str(len(arr))+')</p><ul>'+links+'</ul></section>')
- page='<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v19.6</title><style>body{font:16px system-ui;background:#f3f6fb;color:#152a43;max-width:1150px;margin:auto;padding:25px}header{background:#163353;color:white;border-radius:15px;padding:25px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:15px;margin-top:20px}.card{background:white;border-radius:12px;padding:18px;box-shadow:0 2px 7px #ddd}li{margin:10px 0}a{color:#1766aa}</style><header><h1>Forex Bankmonitor v19.6</h1><p>9 valutapar · '+str(len(current))+' aktuella · '+str(len(historical))+' historiska · '+str(len(UNVERIFIED))+' ej verifierade</p><p>'+esc(data['updated'])+'</p></header><main class="grid">'+''.join(cards)+'</main><p><a href="latest.json">Fullständig JSON-rapport</a></p></html>'
+ page='<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v19.6.1</title><style>body{font:16px system-ui;background:#f3f6fb;color:#152a43;max-width:1150px;margin:auto;padding:25px}header{background:#163353;color:white;border-radius:15px;padding:25px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:15px;margin-top:20px}.card{background:white;border-radius:12px;padding:18px;box-shadow:0 2px 7px #ddd}li{margin:10px 0}a{color:#1766aa}</style><header><h1>Forex Bankmonitor v19.6.1</h1><p>9 valutapar · '+str(len(current))+' aktuella · '+str(len(historical))+' historiska · '+str(len(UNVERIFIED))+' ej verifierade</p><p>'+esc(data['updated'])+'</p></header><main class="grid">'+''.join(cards)+'</main><p><a href="latest.json">Fullständig JSON-rapport</a></p></html>'
  with open('site/index.html','w',encoding='utf-8') as f:f.write(page)
- print('Hybrid v19.6:',len(current),'current;',len(historical),'historical;',len(UNVERIFIED),'unverified')
- print('Performance v19.6:',PERFORMANCE,'total seconds',round(time.monotonic()-start,1))
+ print('Hybrid v19.6.1:',len(current),'current;',len(historical),'historical;',len(UNVERIFIED),'unverified')
+ print('Performance v19.6.1:',PERFORMANCE,'total seconds',round(time.monotonic()-start,1))
 if __name__=='__main__':main()
