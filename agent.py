@@ -160,7 +160,7 @@ def mufg_focus():
   a,reason=article(u,'MUFG')
   if a and set(a['pairs'])&{'USD/JPY','EUR/JPY'}:
    a['pairs']=[p for p in a['pairs'] if p in ('USD/JPY','EUR/JPY')]
-   a['category']='Weekly' if re.search('weekly',url,re.I) else 'Daily'
+   a['category']='Weekly' if re.search('weekly',u,re.I) else 'Daily'
    add(a);stats['accepted']+=1
    logging.info('MUFG ACCEPTED %s %s %s',a['date'],','.join(a['pairs']),u)
   else:
