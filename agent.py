@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forex Bankmonitor v19.7. Preserves nine-pair ActionForex and adds recent MUFG focus."""
+"""Forex Bankmonitor v19.7.1. Preserves nine-pair ActionForex and adds recent MUFG focus."""
 import os,re,json,time,html,logging,datetime as dt
 from urllib.parse import urlparse,urljoin
 from io import BytesIO
@@ -14,8 +14,8 @@ BANKS={'ING':'think.ing.com','UBS':'ubs.com','Deutsche Bank':'dbresearch.com','S
 FOCUS={'RBC':'USD/CAD','Westpac Australia':'AUD/USD','Barclays':'GBP/USD','NatWest':'GBP/USD','Lloyds Bank':'GBP/USD'}
 INDEX={}
 MUFG_INDEX='https://www.mufgresearch.com/fx/'
-S=requests.Session();S.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/19.7)'})
-CACHE={};ARTICLES={};UNVERIFIED={};PERFORMANCE={}
+S=requests.Session();S.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/19.7.1)'})
+CACHE={};ARTICLES={};UNVERIFIED={};PERFORMANCE={};RBC_FORECASTS=[]
 def fetch(url,timeout=(3,7)):
  if url in CACHE:return CACHE[url]
  try:
@@ -214,11 +214,94 @@ def rbc_westpac_focus():
   PERFORMANCE[bank]={'seconds':round(time.monotonic()-start,1),'discovered':len(found),'checked':min(12,len(ranked)),'accepted':len(accepted),'current':current,'historical':len(accepted)-current,'latest_verified_date':max((a['date'] for a in accepted),default=None),'rejections':dict(rejected)}
   logging.info('%s current=%s historical=%s latest_verified_date=%s',bank,current,len(accepted)-current,PERFORMANCE[bank]['latest_verified_date'])
 
+def rbc_sources_and_forecasts():
+ """Read RBC primary sources; store numerical forecasts separately from analyses."""
+ start=time.monotonic();stats=Counter()
+ roots=[
+  ('RBC Economics','https://www.rbc.com/en/economics/monthly-forecast-update/'),
+  ('RBC GAM','https://www.rbcgam.com/en/ca/insights/'),
+  ('RBC Wealth Management','https://www.rbcwealthmanagement.com/en-us/market-commentary')]
+ direct=[
+  ('RBC Financial Markets','https://rbc.com/economics/economic-reports/pdf/financial-markets/rates.pdf','market_statistics'),
+  ('RBC Global Insight Weekly','https://www.rbcwealthmanagement.com/assets/wp-content/uploads/documents/insights/global-insight-weekly.pdf','weekly_analysis')]
+ candidates=[]
+ for label,root in roots:
+  r=fetch(root,timeout=(2,5))
+  if not r:stats['index_unavailable']+=1;continue
+  soup=BeautifulSoup(r.text,'html.parser')
+  for a in soup.select('a[href]'):
+   title=a.get_text(' ',strip=True);u=urljoin(root,a['href']);host=urlparse(u).netloc.lower()
+   if not (host.endswith('rbc.com') or host.endswith('rbcgam.com') or host.endswith('rbcwealthmanagement.com')):continue
+   if re.search('monthly forecast|forecast update|macromemo|global insight weekly|key fx|financial markets daily',title+' '+u,re.I):
+    candidates.append((label,u,'monthly_forecast' if re.search('monthly forecast|forecast update',title+' '+u,re.I) else 'weekly_analysis'))
+ for label,u,kind in direct:candidates.append((label,u,kind))
+ for query in ('site:rbc.com/en/economics/financial-markets-monthly/ "Monthly Forecast Update"','site:rbcgam.com/en/ca/article/ "MacroMemo" Canadian dollar','site:rbcwealthmanagement.com "Global Insight Weekly"'):
+  for x in brave(query,5):
+   u=x.get('url','');host=urlparse(u).netloc.lower()
+   if host.endswith('rbc.com') or host.endswith('rbcgam.com') or host.endswith('rbcwealthmanagement.com'):
+    candidates.append(('RBC',u,'monthly_forecast' if 'forecast' in u.lower() else 'weekly_analysis'))
+ seen=set();unique=[]
+ for item in candidates:
+  key=item[1].split('?')[0].rstrip('/')
+  if key not in seen:seen.add(key);unique.append(item)
+ stats['discovered']=len(unique)
+ for label,u,kind in unique[:16]:
+  stats['checked']+=1;r=fetch(u,timeout=(2,5))
+  if not r:stats['unavailable']+=1;continue
+  if r.content.startswith(b'%PDF'):
+   try:pages=[p.extract_text() or '' for p in PdfReader(BytesIO(r.content)).pages[:5]]
+   except Exception:stats['pdf_unreadable']+=1;continue
+   text='\n'.join(pages);title=pages[0][:150]
+  else:
+   soup=BeautifulSoup(r.text,'html.parser');h=soup.find('h1')
+   title=h.get_text(' ',strip=True) if h else (soup.title.get_text(' ',strip=True) if soup.title else u)
+   for tag in soup(['script','style','nav','footer']):tag.decompose()
+   text=soup.get_text(' ',strip=True)[:25000]
+  date=None
+  if not r.content.startswith(b'%PDF'):
+   for meta in soup.find_all('meta'):
+    name=(meta.get('property') or meta.get('name') or '').lower()
+    if any(k in name for k in ('published','pubdate','date')):
+     date=parse_date(meta.get('content',''))
+     if date:break
+  date=date or parse_date(title+' '+text[:1500]) or parse_date(u)
+  if not date:stats['missing_date']+=1;continue
+  age=(TODAY-date).days
+  if age<0:stats['future_date']+=1;continue
+  if kind in ('monthly_forecast','market_statistics'):
+   # Do not infer quarterly values from unrelated figures or macro tables.
+   # Only capture explicit USD/CAD row data with numeric cells; otherwise retain source link.
+   values=[]
+   for line in text.splitlines():
+    if re.search(r'\bUSD\s*[/\-]\s*CAD\b|\bUSD\s+per\s+CAD\b',line,re.I):
+     nums=re.findall(r'(?<!\d)(?:0\.\d{3,4}|1\.\d{2,4})(?!\d)',line)
+     if nums:
+      values=nums[:8];break
+   RBC_FORECASTS.append({'bank':label,'title':title[:180],'url':u,'date':date.isoformat(),'age_days':age,'type':'statistics' if kind=='market_statistics' else 'quarterly_forecast','values':values,'value_status':'extracted_unlabelled_verify_original' if values else 'see_original_report'})
+   stats['forecasts']+=1
+  else:
+   if age>30:stats['too_old']+=1;continue
+   if not re.search(r'USD\s*[/\-]\s*CAD|USD\s+against\s+(?:the\s+)?CAD|Canadian dollar.{0,70}(?:U\.S\. dollar|US dollar)',text,re.I|re.S):
+    stats['no_usdcad_analysis']+=1;continue
+   a={'bank':label,'title':title[:180],'url':u,'date':date.isoformat(),'pairs':['USD/CAD'],'category':'Weekly','age_days':age}
+   add(a);stats['accepted_analyses']+=1
+ PERFORMANCE['RBC publications']={'seconds':round(time.monotonic()-start,1),**dict(stats)}
+
+def forecast_html():
+ esc=html.escape
+ if not RBC_FORECASTS:return '<p>Inga verifierade RBC-sifferprognoser hittades vid denna körning.</p>'
+ cards=[]
+ for f in sorted(RBC_FORECASTS,key=lambda a:a['date'],reverse=True):
+  note='Värden finns i originalrapporten; ingen säker kvartalstolkning kunde göras.'
+  if f['values']:note='Möjliga kursvärden i rapporten (kvartal ej verifierade): '+', '.join(f['values'])
+  cards.append('<li><a href="'+esc(f['url'],quote=True)+'">'+esc(f['title'])+'</a> | '+esc(f['date'])+' | '+esc(f['type'])+'<br><small>'+esc(note)+'</small></li>')
+ return '<ul>'+''.join(cards)+'</ul>'
+
 def main():
- start=time.monotonic();actionforex();existing_banks();mufg_focus();rbc_westpac_focus()
+ start=time.monotonic();actionforex();existing_banks();mufg_focus();rbc_westpac_focus();rbc_sources_and_forecasts()
  current=sorted((a for a in ARTICLES.values() if a['age_days']<=10),key=lambda a:a['date'],reverse=True)
  historical=sorted((a for a in ARTICLES.values() if a['age_days']>10),key=lambda a:a['date'],reverse=True)
- data={'updated':dt.datetime.now(dt.timezone.utc).isoformat(),'watchlist':PAIRS,'current':current,'historical':historical,'unverified':list(UNVERIFIED.values()),'performance':PERFORMANCE}
+ data={'updated':dt.datetime.now(dt.timezone.utc).isoformat(),'watchlist':PAIRS,'current':current,'historical':historical,'unverified':list(UNVERIFIED.values()),'performance':PERFORMANCE,'rbc_forecasts':RBC_FORECASTS}
  os.makedirs('site',exist_ok=True)
  with open('site/latest.json','w',encoding='utf-8') as f:json.dump(data,f,ensure_ascii=False,indent=2)
  esc=html.escape;cards=[]
@@ -226,8 +309,8 @@ def main():
   arr=[a for a in current if p in a['pairs']]
   links=''.join('<li><a href="'+esc(a['url'],quote=True)+'">'+esc(a['title'])+'</a><br><small>'+esc(a['bank'])+' | '+esc(a['date'])+'</small></li>' for a in arr)
   cards.append('<section class="card"><h2>'+esc(p)+'</h2><p>'+('Aktuella analyser' if arr else 'Ingen aktuell verifierad analys')+' ('+str(len(arr))+')</p><ul>'+links+'</ul></section>')
- page='<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v19.7</title><style>body{font:16px system-ui;background:#f3f6fb;color:#152a43;max-width:1150px;margin:auto;padding:25px}header{background:#163353;color:white;border-radius:15px;padding:25px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:15px;margin-top:20px}.card{background:white;border-radius:12px;padding:18px;box-shadow:0 2px 7px #ddd}li{margin:10px 0}a{color:#1766aa}</style><header><h1>Forex Bankmonitor v19.7</h1><p>9 valutapar · '+str(len(current))+' aktuella · '+str(len(historical))+' historiska · '+str(len(UNVERIFIED))+' ej verifierade</p><p>'+esc(data['updated'])+'</p></header><main class="grid">'+''.join(cards)+'</main><p><a href="latest.json">Fullständig JSON-rapport</a></p></html>'
+ page='<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v19.7.1</title><style>body{font:16px system-ui;background:#f3f6fb;color:#152a43;max-width:1150px;margin:auto;padding:25px}header{background:#163353;color:white;border-radius:15px;padding:25px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:15px;margin-top:20px}.card{background:white;border-radius:12px;padding:18px;box-shadow:0 2px 7px #ddd}li{margin:10px 0}a{color:#1766aa}</style><header><h1>Forex Bankmonitor v19.7.1</h1><p>9 valutapar · '+str(len(current))+' aktuella · '+str(len(historical))+' historiska · '+str(len(UNVERIFIED))+' ej verifierade</p><p>'+esc(data['updated'])+'</p></header><main class="grid">'+''.join(cards)+'</main><section class="card"><h2>RBC USD/CAD: sifferprognoser och marknadsstatistik</h2><p>Separat från verifierade analyser. Kvartalsvärden visas bara om de kan verifieras i originalrapporten.</p>'+forecast_html()+'</section><p><a href="latest.json">Fullständig JSON-rapport</a></p></html>'
  with open('site/index.html','w',encoding='utf-8') as f:f.write(page)
- print('Hybrid v19.7:',len(current),'current;',len(historical),'historical;',len(UNVERIFIED),'unverified')
- print('Performance v19.7:',PERFORMANCE,'total seconds',round(time.monotonic()-start,1))
+ print('Hybrid v19.7.1:',len(current),'current;',len(historical),'historical;',len(UNVERIFIED),'unverified')
+ print('Performance v19.7.1:',PERFORMANCE,'total seconds',round(time.monotonic()-start,1))
 if __name__=='__main__':main()
