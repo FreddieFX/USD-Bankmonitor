@@ -11,11 +11,11 @@ from bs4 import BeautifulSoup
 from pypdf import PdfReader
 logging.basicConfig(level=logging.INFO,format='%(levelname)s %(message)s')
 TODAY=dt.datetime.now(dt.timezone.utc).date()
-PAIRS=['EUR/USD','GBP/USD','USD/JPY','USD/CHF','USD/CAD','AUD/USD','NZD/USD','EUR/GBP','EUR/JPY','GBP/JPY']
+PAIRS=['EUR/USD','GBP/USD','USD/JPY','USD/CHF','USD/CAD','AUD/USD','EUR/GBP','EUR/JPY','GBP/JPY']
 BANKS={'ING':('think.ing.com',None),'UBS':('ubs.com',None),'Deutsche Bank':('dbresearch.com',None),'SEB':('sebgroup.com',None),'OCBC Bank':('ocbc.com',None),'FXStreet':('fxstreet.com',None),'RBC':('rbc.com','USD/CAD'),'MUFG':('mufgresearch.com','USD/JPY EUR/JPY'),'Westpac Australia':('westpaciq.com.au','AUD/USD'),'Barclays':('barclays.com','GBP/USD'),'NatWest':('natwest.com','GBP/USD'),'Lloyds Bank':('lloydsbank.com','GBP/USD')}
 INDEX={'MUFG':'https://www.mufgresearch.com/fx/','RBC':'https://www.rbc.com/economics/','Westpac Australia':'https://www.westpaciq.com.au/economics'}
-NZBANKS={'BNZ':'bnz.co.nz','ASB':'asb.co.nz','Westpac New Zealand':'westpac.co.nz'}
-SESSION=requests.Session();SESSION.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/19.3)'})
+NZBANKS={}
+SESSION=requests.Session();SESSION.headers.update({'User-Agent':'Mozilla/5.0 (compatible; ForexBankmonitor/19.4)'})
 CACHE={};ARTICLES={};UNVERIFIED={};PERFORMANCE={}
 def fetch(url,timeout=(3,7)):
  if url in CACHE:return CACHE[url]
@@ -124,27 +124,9 @@ def existing_banks():
    if a and (not focus or set(a['pairs'])&set(focus.split())):add(a)
    elif reason:UNVERIFIED[u]={'bank':bank,'url':u,'title':u.rsplit('/',1)[-1],'reason':reason}
   PERFORMANCE[bank]={'seconds':round(time.monotonic()-start,1),'discovered':len(urls),'checked':checked}
-def nzd_brave():
- for bank,domain in NZBANKS.items():
-  start=time.monotonic();stats=Counter();hits=[];seen=set()
-  for period in ('daily','weekly'):
-   for x in brave(f'site:{domain} "NZD/USD" {period} currency market report',5):
-    u=x.get('url','');host=urlparse(u).netloc.lower()
-    if u not in seen and (host==domain or host.endswith('.'+domain)):
-     seen.add(u);hits.append(x)
-  stats['discovered']=len(hits)
-  for x in hits[:3]:
-   u=x['url'];stats['checked']+=1
-   a,reason=article(u,bank,'NZD/USD',timeout=(2,4))
-   if a:add(a);stats['accepted']+=1;logging.info('NZD/USD %s ACCEPTED %s',bank,u)
-   else:
-    stats[reason]+=1;UNVERIFIED[u]={'bank':bank,'url':u,'title':x.get('title','')[:160],'pairs':['NZD/USD'],'reason':reason}
-    logging.info('NZD/USD %s UNVERIFIED %s %s',bank,reason,u)
-  for x in hits[3:]:
-   u=x['url'];UNVERIFIED.setdefault(u,{'bank':bank,'url':u,'title':x.get('title','')[:160],'pairs':['NZD/USD'],'reason':'not_checked_limit'})
-  PERFORMANCE[bank]={'seconds':round(time.monotonic()-start,1),'discovered':stats['discovered'],'checked':stats['checked'],'accepted':stats['accepted'],'rejections':{k:v for k,v in stats.items() if k not in ('discovered','checked','accepted')}}
+
 def main():
- start=time.monotonic();actionforex();existing_banks();nzd_brave()
+ start=time.monotonic();actionforex();existing_banks()
  current=sorted((a for a in ARTICLES.values() if a['age_days']<=10),key=lambda a:a['date'],reverse=True)
  historical=sorted((a for a in ARTICLES.values() if a['age_days']>10),key=lambda a:a['date'],reverse=True)
  data={'updated':dt.datetime.now(dt.timezone.utc).isoformat(),'watchlist':PAIRS,'current':current,'historical':historical,'unverified':list(UNVERIFIED.values()),'performance':PERFORMANCE}
@@ -153,12 +135,11 @@ def main():
  esc=html.escape;cards=[]
  for p in PAIRS:
   arr=[a for a in current if p in a['pairs']]
-  pending=[a for a in UNVERIFIED.values() if p in a.get('pairs',[])]
-  status=('Verifierad analys' if arr else ('Rapporter hittade men ej verifierade' if pending else 'Ingen aktuell rapport hittad')) if p=='NZD/USD' else ('Aktuella analyser' if arr else 'Ingen aktuell verifierad analys')
+  status='Aktuella analyser' if arr else 'Ingen aktuell verifierad analys'
   links=''.join('<li><a href="'+esc(a['url'],quote=True)+'">'+esc(a['title'])+'</a><br><small>'+esc(a['bank'])+' | '+esc(a['date'])+'</small></li>' for a in arr)
   cards.append('<section class="card"><h2>'+esc(p)+'</h2><p>'+esc(status)+' ('+str(len(arr))+')</p><ul>'+links+'</ul></section>')
- page='''<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v19.3</title><style>body{font:16px system-ui;background:#f3f6fb;color:#152a43;max-width:1150px;margin:auto;padding:25px}header{background:#163353;color:white;border-radius:15px;padding:25px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:15px;margin-top:20px}.card{background:white;border-radius:12px;padding:18px;box-shadow:0 2px 7px #ddd}li{margin:10px 0}a{color:#1766aa}</style><header><h1>Forex Bankmonitor v19.3</h1><p>10 valutapar · '''+str(len(current))+''' aktuella · '''+str(len(historical))+''' historiska · '''+str(len(UNVERIFIED))+''' ej verifierade</p><p>'''+esc(data['updated'])+'''</p></header><main class="grid">'''+''.join(cards)+'''</main><p><a href="latest.json">Fullständig JSON-rapport</a></p></html>'''
+ page='''<!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forex Bankmonitor v19.4</title><style>body{font:16px system-ui;background:#f3f6fb;color:#152a43;max-width:1150px;margin:auto;padding:25px}header{background:#163353;color:white;border-radius:15px;padding:25px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:15px;margin-top:20px}.card{background:white;border-radius:12px;padding:18px;box-shadow:0 2px 7px #ddd}li{margin:10px 0}a{color:#1766aa}</style><header><h1>Forex Bankmonitor v19.4</h1><p>9 valutapar · '''+str(len(current))+''' aktuella · '''+str(len(historical))+''' historiska · '''+str(len(UNVERIFIED))+''' ej verifierade</p><p>'''+esc(data['updated'])+'''</p></header><main class="grid">'''+''.join(cards)+'''</main><p><a href="latest.json">Fullständig JSON-rapport</a></p></html>'''
  with open('site/index.html','w',encoding='utf-8') as f:f.write(page)
- print('Hybrid v19.3:',len(current),'current;',len(historical),'historical;',len(UNVERIFIED),'unverified')
- print('Performance v19.3:',PERFORMANCE,'total seconds',round(time.monotonic()-start,1))
+ print('Hybrid v19.4:',len(current),'current;',len(historical),'historical;',len(UNVERIFIED),'unverified')
+ print('Performance v19.4:',PERFORMANCE,'total seconds',round(time.monotonic()-start,1))
 if __name__=='__main__':main()
